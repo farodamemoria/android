@@ -1,4 +1,4 @@
-﻿package com.meta.wearable.dat.externalsampleapps.cameraaccess.stream
+package com.meta.wearable.dat.externalsampleapps.cameraaccess.stream
 
 import android.Manifest
 import android.content.Context

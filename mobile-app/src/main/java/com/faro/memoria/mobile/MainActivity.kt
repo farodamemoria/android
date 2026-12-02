@@ -1,4 +1,4 @@
-﻿package com.faro.memoria.mobile
+package com.faro.memoria.mobile
 
 import android.Manifest
 import android.bluetooth.BluetoothManager
@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
   private var autoCapturePending = false
 
   private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-    if (granted[Manifest.permission.RECORD_AUDIO] == true) startFaro() else status.text = "El micrÃ³fono es necesario"
+    if (granted[Manifest.permission.RECORD_AUDIO] == true) startFaro() else status.text = "El micrófono es necesario"
   }
 
   private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -88,13 +88,13 @@ class MainActivity : ComponentActivity() {
     val cream = ContextCompat.getColor(this, R.color.faro_cream)
 
     status = TextView(this).apply {
-      text = "Faro estÃ¡ en pausa"
+      text = "Faro está en pausa"
       textSize = 19f
       setTextColor(deep)
       typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     devices = TextView(this).apply {
-      text = "Comprobando dispositivosâ€¦"
+      text = "Comprobando dispositivos…"
       textSize = 12.5f
       setTextColor(muted)
       setLineSpacing(dp(3).toFloat(), 1f)
@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
       setBackgroundColor(Color.TRANSPARENT)
     }
     previewHint = TextView(this).apply {
-      text = "La cÃ¡mara estÃ¡ en pausa\n\nPide una foto durante la conversaciÃ³n o usa el botÃ³n de abajo."
+      text = "La cámara está en pausa\n\nPide una foto durante la conversación o usa el botón de abajo."
       textSize = 15f
       setTextColor(muted)
       gravity = Gravity.CENTER
@@ -137,7 +137,7 @@ class MainActivity : ComponentActivity() {
       addView(previewHint, FrameLayout.LayoutParams(-1, -1))
     }
     pairingCode = EditText(this).apply {
-      hint = "CÃ³digo de emparejamiento"
+      hint = "Código de emparejamiento"
       textSize = 16f
       setTextColor(deep)
       setHintTextColor(muted)
@@ -147,7 +147,7 @@ class MainActivity : ComponentActivity() {
       isAllCaps = true
     }
     pair = Button(this).apply {
-      text = "Emparejar este mÃ³vil"
+      text = "Emparejar este móvil"
       isAllCaps = false
       textSize = 15f
       setTextColor(green)
@@ -162,7 +162,7 @@ class MainActivity : ComponentActivity() {
       background = ContextCompat.getDrawable(this@MainActivity, R.drawable.card_soft)
       setPadding(dp(18), dp(16), dp(18), dp(16))
       addView(TextView(this@MainActivity).apply {
-        text = "CONECTAR ESTE MÃ“VIL"
+        text = "CONECTAR ESTE MÓVIL"
         textSize = 11f
         letterSpacing = 0.12f
         setTextColor(green)
@@ -172,7 +172,7 @@ class MainActivity : ComponentActivity() {
       addView(pair, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
     }
     val photo = Button(this).apply {
-      text = "Hacer foto con el mÃ³vil"
+      text = "Hacer foto con el móvil"
       isAllCaps = false
       textSize = 15f
       setTextColor(green)
@@ -196,7 +196,7 @@ class MainActivity : ComponentActivity() {
     updateNotificationsButton()
     // KAN-185: diagnostico del llavero BLE.
     bleButton = Button(this).apply {
-      text = "DiagnÃ³stico llavero BLE"
+      text = "Diagnóstico llavero BLE"
       isAllCaps = false
       textSize = 14f
       setTextColor(deep)
@@ -218,13 +218,13 @@ class MainActivity : ComponentActivity() {
       orientation = LinearLayout.VERTICAL
       setPadding(dp(12), 0, 0, 0)
       addView(TextView(this@MainActivity).apply {
-        text = "Faro MÃ³vil"
+        text = "Faro Móvil"
         textSize = 25f
         setTextColor(deep)
         typeface = Typeface.create("serif", Typeface.BOLD)
       })
       addView(TextView(this@MainActivity).apply {
-        text = "CompaÃ±Ã­a y memoria, sin gafas"
+        text = "Compañía y memoria, sin gafas"
         textSize = 12f
         setTextColor(muted)
       })
@@ -243,7 +243,7 @@ class MainActivity : ComponentActivity() {
       addView(devices, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
     }
     val footer = TextView(this).apply {
-      text = "Faro da Memoria Â· cuidado y compaÃ±Ã­a"
+      text = "Faro da Memoria · cuidado y compañía"
       textSize = 11f
       setTextColor(muted)
       gravity = Gravity.CENTER
@@ -382,7 +382,7 @@ class MainActivity : ComponentActivity() {
     }, ContextCompat.getMainExecutor(this))
   }
 
-  /** KAN-145: cÃ¡mara integrada (CameraX) para no perder la sesiÃ³n de voz al hacer la foto. */
+  /** KAN-145: cámara integrada (CameraX) para no perder la sesión de voz al hacer la foto. */
   private fun showCameraOverlay() {
     cameraOverlay.visibility = android.view.View.VISIBLE
     shutterButton.isEnabled = false
@@ -404,8 +404,8 @@ class MainActivity : ComponentActivity() {
       provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, cameraPreview, imageCapture)
     } catch (error: Exception) {
       cameraOverlay.visibility = android.view.View.GONE
-      status.text = "No he podido abrir la cÃ¡mara"
-      cameraGate.finish()?.let { pending -> controller.submitCameraError(pending, "No he podido abrir la cÃ¡mara") }
+      status.text = "No he podido abrir la cámara"
+      cameraGate.finish()?.let { pending -> controller.submitCameraError(pending, "No he podido abrir la cámara") }
     }
   }
 
@@ -458,7 +458,7 @@ class MainActivity : ComponentActivity() {
     val callId = cameraGate.finish()
     cameraOverlay.visibility = android.view.View.GONE
     cameraProvider?.unbindAll()
-    if (cancelled && callId != null) controller.submitCameraError(callId, "El usuario cancelÃ³ la foto")
+    if (cancelled && callId != null) controller.submitCameraError(callId, "El usuario canceló la foto")
   }
 
   private fun showImage(payload: String) {
@@ -545,10 +545,10 @@ class MainActivity : ComponentActivity() {
     val linked = preferences.getString("device_credential", "").orEmpty().isNotBlank()
     pairingCard.visibility = if (linked) View.GONE else View.VISIBLE
     if (linked) {
-      status.text = "MÃ³vil emparejado. Faro estÃ¡ en pausa"
+      status.text = "Móvil emparejado. Faro está en pausa"
       startDeviceStatusPolling()
     } else {
-      devices.text = "Empareja este mÃ³vil para ver el estado de los dispositivos"
+      devices.text = "Empareja este móvil para ver el estado de los dispositivos"
     }
   }
 
@@ -769,8 +769,8 @@ class MainActivity : ComponentActivity() {
                 val age = last?.let { minutesSince(it) }
                 return when {
                   kind == "backend" -> "activo"
-                  age == null -> "sin seÃ±al"
-                  age < 15 -> "en lÃ­nea"
+                  age == null -> "sin señal"
+                  age < 15 -> "en línea"
                   else -> "hace ${formatAge(age)}"
                 }
               }
@@ -780,19 +780,19 @@ class MainActivity : ComponentActivity() {
                   if (watch?.optBoolean("available") == true) {
                     val heart = watch.optInt("heart_rate_bpm")
                     val oxygen = watch.optDouble("oxygen_percent", 0.0)
-                    val suffix = if (watchAge != null && watchAge > 45) " Â· hace ${formatAge(watchAge)}" else ""
-                    "$heart lpm Â· ${"%.0f".format(oxygen)} %$suffix"
+                    val suffix = if (watchAge != null && watchAge > 45) " · hace ${formatAge(watchAge)}" else ""
+                    "$heart lpm · ${"%.0f".format(oxygen)} %$suffix"
                   } else {
                     "sin datos"
                   }
               val camera = json.optJSONObject("camera")
-              val cameraText = if (camera?.optBoolean("online") == true) "en lÃ­nea" else "sin seÃ±al"
+              val cameraText = if (camera?.optBoolean("online") == true) "en línea" else "sin señal"
               val trackers = json.optJSONArray("trackers")
               val tracker = trackers?.optJSONObject(0)
               val trackerText = tracker?.optString("name")?.ifBlank { "Llavero" } ?: "sin llavero"
-              "Gafas: ${sourceLine("glasses")} Â· Servicio: ${sourceLine("backend")}\n" +
+              "Gafas: ${sourceLine("glasses")} · Servicio: ${sourceLine("backend")}\n" +
                   "Reloj: $watchText\n" +
-                  "CÃ¡mara: $cameraText Â· Portal: ${sourceLine("portal")} Â· MÃ³vil: ${sourceLine("phone")}\n" +
+                  "Cámara: $cameraText · Portal: ${sourceLine("portal")} · Móvil: ${sourceLine("phone")}\n" +
                   "Llavero: $trackerText"
             }
           }
@@ -815,8 +815,8 @@ class MainActivity : ComponentActivity() {
 
   private fun claimPairing() {
     val code = pairingCode.text.toString().trim().uppercase()
-    if (code.length != 8) { status.text = "Introduce el cÃ³digo de ocho caracteres"; return }
-    status.text = "Emparejando el mÃ³vilâ€¦"
+    if (code.length != 8) { status.text = "Introduce el código de ocho caracteres"; return }
+    status.text = "Emparejando el móvil…"
     pair.isEnabled = false
     Thread {
       val result = runCatching {
@@ -837,15 +837,15 @@ class MainActivity : ComponentActivity() {
           getSystemService(InputMethodManager::class.java)
             .hideSoftInputFromWindow(pairingCode.windowToken, 0)
           updatePairingState()
-        }.onFailure { status.text = "El cÃ³digo no es vÃ¡lido o ha caducado" }
+        }.onFailure { status.text = "El código no es válido o ha caducado" }
       }
     }.start()
   }
 
-  /** KAN-68: abre la cÃ¡mara una sola vez por peticiÃ³n; el resto se responden sin reabrirla. */
+  /** KAN-68: abre la cámara una sola vez por petición; el resto se responden sin reabrirla. */
   private fun onCameraRequested(callId: String) {
     if (!cameraGate.beginAuto(callId)) {
-      controller.submitCameraError(callId, "No puedo abrir la cÃ¡mara ahora")
+      controller.submitCameraError(callId, "No puedo abrir la cámara ahora")
       return
     }
     autoCapturePending = true
@@ -863,7 +863,7 @@ class MainActivity : ComponentActivity() {
     if (!::notificationsButton.isInitialized) return
     val on = preferences.getBoolean("read_notifications", true) && notificationsAllowed()
     notificationsButton.text =
-        if (on) "Notificaciones en voz alta: SÃ" else "Notificaciones en voz alta: NO"
+        if (on) "Notificaciones en voz alta: SÍ" else "Notificaciones en voz alta: NO"
   }
 
   /** KAN-152: activa la lectura de notificaciones y llamadas (necesita permiso del usuario). */
@@ -873,14 +873,14 @@ class MainActivity : ComponentActivity() {
       preferences.edit().putBoolean("read_notifications", !current).apply()
       updateNotificationsButton()
       status.text =
-          if (!current) "LeerÃ© las notificaciones en voz alta" else "No leerÃ© las notificaciones"
+          if (!current) "Leeré las notificaciones en voz alta" else "No leeré las notificaciones"
       return
     }
     preferences.edit().putBoolean("read_notifications", true).apply()
     runCatching {
       startActivity(android.content.Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
     }.onFailure {
-      status.text = "Abre Ajustes > Acceso a notificaciones y activa Faro MÃ³vil"
+      status.text = "Abre Ajustes > Acceso a notificaciones y activa Faro Móvil"
     }
   }
 
@@ -925,11 +925,11 @@ class MainActivity : ComponentActivity() {
     }
     val scanner = adapter.bluetoothLeScanner
     if (scanner == null) {
-      status.text = "Este mÃ³vil no puede escanear BLE"
+      status.text = "Este móvil no puede escanear BLE"
       return
     }
     bleScanning = true
-    status.text = "Buscando llaveros BLE (15 s)â€¦"
+    status.text = "Buscando llaveros BLE (15 s)…"
     val found = sortedSetOf<String>()
     val callback =
         object : ScanCallback() {
@@ -1022,7 +1022,7 @@ class MainActivity : ComponentActivity() {
     val rssi = bestRssi
     val status = if (rssi != null && rssi >= -80) "near" else "far"
     val place =
-        if (rssi != null) "cerca del mÃ³vil ($rssi dBm)" else "sin seÃ±al del llavero"
+        if (rssi != null) "cerca del móvil ($rssi dBm)" else "sin señal del llavero"
     android.util.Log.i("FaroBLE", "tracker status=$status place=$place")
     postTrackerStatus(credential, status, place)
   }
@@ -1092,7 +1092,12 @@ class MainActivity : ComponentActivity() {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
     runCatching { http.newCall(request).execute().use { it.isSuccessful } }
-    android.util.Log.i("FaroBLE", "resultado comprobacion llavero: found=$found rssi=$rssi")
+    val code =
+        runCatching {
+              http.newCall(request).execute().use { it.code }
+            }
+            .getOrDefault(-1)
+    android.util.Log.i("FaroBLE", "resultado comprobacion llavero: found=$found rssi=$rssi http=$code")
   }
 
   private fun scanTrackerRssi(): Int? {
