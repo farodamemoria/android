@@ -10,13 +10,16 @@
 //
 // Drives the camera screen by exercising the SDK's camera lifecycle as explicit steps: create and
 // start a DeviceSession, add and start a Stream, capture a photo or record video, stop the stream,
-// end the session. Owns the screen-scoped pieces — the DeviceSession, its Stream, the on-device
+// end the session. Owns the screen-scoped pieces - the DeviceSession, its Stream, the on-device
 // HEVC preview decoder, and the passthrough video recorder. The UI binds to the SDK's own
 // DeviceSessionState / StreamState so the sample shows the real state machine.
 
 package com.meta.wearable.dat.externalsampleapps.cameraaccess.camera
 
 import android.app.Application
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -51,6 +54,7 @@ import com.meta.wearable.dat.externalsampleapps.cameraaccess.face.FaceRecognitio
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.face.LocalFaceDetector
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.AmbientListeningService
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.AudioInputHandler
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.closeHttpClientQuietly
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.HevcDecoder
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.HevcParameterSetCollector
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.OpenAiVoiceController
@@ -64,10 +68,13 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.time.Duration
+import java.time.Instant
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -99,6 +106,8 @@ class CameraViewModel(
 
   companion object {
     private const val TAG = "CameraAccess:CameraViewModel"
+    // KAN-249 QA: disparador por broadcast para probar la lectura del reloj sin voz.
+    @Volatile var debugVitalsTrigger: (() -> Unit)? = null
     // A fluid preview is important because this decoded surface also supplies face-review frames.
     // Twenty-four FPS avoids the heavy motion smearing observed in the previous seven-FPS preview.
     private const val FRAME_RATE = 24
@@ -116,6 +125,10 @@ class CameraViewModel(
   private val _uiState = MutableStateFlow(CameraUiState())
   val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
+  // KAN-247: estado de reloj, camara Tapo y llavero para mostrarlo en la pantalla principal.
+  private val _deviceStatus = MutableStateFlow(DeviceStatus())
+  val deviceStatus: StateFlow<DeviceStatus> = _deviceStatus.asStateFlow()
+
   private var session: DeviceSession? = null
   private var camera: Camera? = null
   private var stream: Stream? = null
@@ -123,6 +136,9 @@ class CameraViewModel(
   // Recording pieces. The single compressed-HEVC stream feeds both the on-screen decoder and the
   // passthrough MP4 writer.
   private val audioInputHandler = AudioInputHandler(application)
+  // KAN-249: lector de pulso/oxigeno del reloj DM56 via Health Connect.
+  private val healthVitalsReader =
+      com.meta.wearable.dat.externalsampleapps.cameraaccess.health.HealthVitalsReader(application)
   private val realtimePreferences =
       application.getSharedPreferences("faro-realtime", Application.MODE_PRIVATE)
   private val pairingHttpClient = OkHttpClient()
@@ -144,7 +160,7 @@ class CameraViewModel(
   private val frameDispatcher = Dispatchers.Default.limitedParallelism(1)
 
   // Guards decoder create/teardown so a frame can't bind a new decoder to a Surface that
-  // setSurface(null) just released — the @Volatile refs alone can't fix that check-then-act.
+  // setSurface(null) just released - the @Volatile refs alone can't fix that check-then-act.
   private val decoderLock = Any()
 
   // @Volatile: single refs shared by the frame-collector and main threads, nulled at teardown.
@@ -175,6 +191,8 @@ class CameraViewModel(
 
   init {
     videoRecorder.setAudioInputHandler(audioInputHandler)
+    // KAN-209: atender las peticiones de transmision en directo del portal.
+    startLiveViewPolling()
 
     // Mirror the recorder's intent/elapsed into UI state.
     viewModelScope.launch {
@@ -191,7 +209,7 @@ class CameraViewModel(
     viewModelScope.launch {
       audioInputHandler.wasInterrupted.collect { interrupted ->
         if (interrupted && _uiState.value.isRecording) {
-          Log.w(TAG, "Audio interrupted — stopping recording")
+          Log.w(TAG, "Audio interrupted - stopping recording")
           stopVideoRecording()
         }
       }
@@ -205,6 +223,7 @@ class CameraViewModel(
         updateAutomaticFaceRecognition()
       }
     }
+
     viewModelScope.launch {
       openAiVoiceController.error.collect { error ->
         _uiState.update { it.copy(voiceError = error) }
@@ -215,6 +234,12 @@ class CameraViewModel(
       // KAN-201: banda de subtitulos con lo que dice Faro y lo que escucha del paciente.
       openAiVoiceController.subtitle.collect { subtitle ->
         _uiState.update { it.copy(subtitle = subtitle) }
+      }
+    }
+    // KAN-259: imagen pedida por Faro (foto de familiar, mapa del llavero...).
+    viewModelScope.launch {
+      openAiVoiceController.imageOverlay.collect { overlay ->
+        _uiState.update { it.copy(imageOverlay = overlay) }
       }
     }
     viewModelScope.launch {
@@ -277,6 +302,36 @@ class CameraViewModel(
         }
       }
     }
+    // KAN-249: pulso, oxigeno y pasos del reloj DM56 via Health Connect.
+    viewModelScope.launch {
+      openAiVoiceController.healthVitalsRequests.collect { request ->
+        handleHealthVitals(request.callId)
+      }
+    }
+    debugVitalsTrigger = {
+      viewModelScope.launch {
+        handleHealthVitals("debug-vitals-${System.currentTimeMillis()}")
+        pushHealthVitals()
+        pushDeviceHeartbeat()
+      }
+    }
+    // KAN-247: envia las constantes del reloj al backend para que salgan en los avisos de WhatsApp.
+    viewModelScope.launch {
+      delay(8_000)
+      while (true) {
+        pushHealthVitals()
+        pushDeviceHeartbeat()
+        delay(5 * 60_000L)
+      }
+    }
+    // KAN-247: refresca el estado de reloj, camara y llavero cada minuto.
+    viewModelScope.launch {
+      delay(4_000)
+      while (true) {
+        refreshDeviceStatus()
+        delay(60_000L)
+      }
+    }
     // The receiver owns the HFP lifecycle. La voz NO se detiene si el HFP parpadea: mantenemos la
     // sesion de voz viva para que el paciente no pierda la conversacion (evita cortes).
     viewModelScope.launch {
@@ -294,6 +349,211 @@ class CameraViewModel(
   }
 
   // MARK: - Surface
+
+  /** KAN-249: lee el reloj (Health Connect) y responde por el socket de voz. */
+  private suspend fun handleHealthVitals(callId: String) {
+    android.util.Log.i("FaroVitals", "request callId=$callId")
+    val outcome = runCatching { healthVitalsReader.latest() }.getOrElse { error ->
+      com.meta.wearable.dat.externalsampleapps.cameraaccess.health.HealthVitals(
+          status = "error",
+          message = "No he podido leer el reloj: ${error.message}",
+      )
+    }
+    android.util.Log.i(
+        "FaroVitals",
+        "result success=${outcome.success} status=${outcome.status} message=${outcome.message}",
+    )
+    openAiVoiceController.submitHealthVitalsResult(
+        callId = callId,
+        success = outcome.success,
+        status = outcome.status,
+        message = outcome.message,
+        heartRateBpm = outcome.heartRateBpm,
+        heartRateAt = outcome.heartRateAt,
+        heartRateAgeMinutes = outcome.heartRateAgeMinutes,
+        oxygenPercent = outcome.oxygenPercent,
+        oxygenAt = outcome.oxygenAt,
+        oxygenAgeMinutes = outcome.oxygenAgeMinutes,
+        stepsToday = outcome.stepsToday,
+        distanceMetersToday = outcome.distanceMetersToday,
+        caloriesToday = outcome.caloriesToday,
+        sleepMinutesLastNight = outcome.sleepMinutesLastNight,
+    )
+  }
+
+  /** KAN-247: publica las constantes en el backend para que salgan en los avisos de WhatsApp. */
+  private suspend fun pushHealthVitals() {
+    val outcome = runCatching { healthVitalsReader.latest() }.getOrElse { error ->
+      android.util.Log.w("FaroVitals", "push read failed: ${error.message}")
+      return
+    }
+    if (!outcome.success) return
+    val payload =
+        JSONObject().apply {
+          outcome.heartRateBpm?.let { put("heart_rate_bpm", it) }
+          outcome.oxygenPercent?.let { put("oxygen_percent", it) }
+          outcome.stepsToday?.let { put("steps_today", it) }
+          outcome.distanceMetersToday?.let { put("distance_meters_today", it) }
+          outcome.caloriesToday?.let { put("calories_today", it) }
+          outcome.sleepMinutesLastNight?.let { put("sleep_minutes_last_night", it) }
+          outcome.heartRateAt?.let { put("measured_at", it) }
+          put("source", "watch-dm56")
+        }
+    withContext(Dispatchers.IO) {
+      runCatching {
+            val request =
+                Request.Builder()
+                    .url(
+                        BuildConfig.AURA_BACKEND_URL.trimEnd('/') + "/v1/health/vitals"
+                    )
+                    .header("Authorization", "Bearer ${BuildConfig.AURA_ACCESS_TOKEN}")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+            pairingHttpClient.newCall(request).execute().use { response ->
+              android.util.Log.i("FaroVitals", "push http=${response.code}")
+            }
+          }
+          .onFailure { android.util.Log.w("FaroVitals", "push failed: ${it.message}") }
+    }
+  }
+
+  /** KAN-247: latido del movil (y de las gafas conectadas) para el estado del portal. */
+  private suspend fun pushDeviceHeartbeat() {
+    val sources = mutableListOf("phone")
+    if (wearablesViewModel.uiState.value.hasActiveDevice) sources.add("glasses")
+    for (source in sources) {
+      val payload = JSONObject().put("source", source)
+      if (source == "phone") {
+        batteryPercent()?.let { payload.put("battery_percent", it) }
+      }
+      withContext(Dispatchers.IO) {
+        runCatching {
+              val request =
+                  Request.Builder()
+                      .url(
+                          BuildConfig.AURA_BACKEND_URL.trimEnd('/') + "/v1/devices/heartbeat"
+                      )
+                      .header("Authorization", "Bearer ${BuildConfig.AURA_ACCESS_TOKEN}")
+                      .post(
+                          payload.toString()
+                              .toRequestBody("application/json".toMediaType())
+                      )
+                      .build()
+              pairingHttpClient.newCall(request).execute().use { response ->
+                android.util.Log.i("FaroVitals", "heartbeat $source http=${response.code}")
+              }
+            }
+            .onFailure {
+              android.util.Log.w("FaroVitals", "heartbeat $source failed: ${it.message}")
+            }
+      }
+    }
+  }
+
+  /** KAN-247: bateria del movil para el estado de dispositivos. */
+  private fun batteryPercent(): Int? {
+    val intent =
+        getApplication<Application>()
+            .registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+    val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+    return if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(0, 100) else null
+  }
+
+  /** KAN-247: consulta camara y llavero y mezcla su estado con los datos del reloj. */
+  private suspend fun refreshDeviceStatus() {
+    val wearables = wearablesViewModel.uiState.value
+    val glasses =
+        when {
+          wearables.hasActiveDevice -> DeviceStatusItem("Gafas", "conectadas", "ok")
+          wearables.isRegistered -> DeviceStatusItem("Gafas", "sin conexion", "bad")
+          else -> DeviceStatusItem("Gafas", "sin registrar", "warn")
+        }
+    val vitals = runCatching { healthVitalsReader.latest() }.getOrNull()
+    val watch =
+        when {
+          vitals == null || vitals.status == "unavailable" ->
+              DeviceStatusItem("Reloj", "sin acceso a salud", "bad")
+          vitals.heartRateAgeMinutes == null ->
+              DeviceStatusItem("Reloj", "sin datos recientes", "warn")
+          vitals.heartRateAgeMinutes <= 15 ->
+              DeviceStatusItem("Reloj", "hace ${vitals.heartRateAgeMinutes} min", "ok")
+          else ->
+              DeviceStatusItem("Reloj", "hace ${vitals.heartRateAgeMinutes} min", "warn")
+        }
+
+    val cameraJson = backendJson("/v1/camera/status")
+    val camera =
+        when {
+          cameraJson == null -> DeviceStatusItem("Ojo Tapo", "sin servidor", "bad")
+          cameraJson.optBoolean("online", false) -> {
+            val last = cameraJson.optString("last_frame_at").takeIf { it.isNotBlank() }
+            val age = last?.let { minutesSince(it) }
+            DeviceStatusItem(
+                "Ojo Tapo",
+                if (age != null && age > 5) "imagen ${formatAge(age)}" else "en linea",
+                "ok",
+            )
+          }
+          else -> DeviceStatusItem("Ojo Tapo", "sin conexion", "bad")
+        }
+
+    val trackers = backendJsonArray("/v1/trackers")
+    val trackerJson = if (trackers != null && trackers.length() > 0) trackers.optJSONObject(0) else null
+    val tracker =
+        if (trackerJson == null) {
+          DeviceStatusItem("Llavero", "sin llavero configurado", "warn")
+        } else {
+          val name = trackerJson.optString("name").ifBlank { "Llavero" }
+          val place =
+              trackerJson.optString("place").ifBlank { trackerJson.optString("status", "sin datos") }
+          val lastSeen = trackerJson.optString("last_seen_at").takeIf { it.isNotBlank() }
+          val age = lastSeen?.let { minutesSince(it) }
+          val level = if (age == null || age > 12 * 60) "warn" else "ok"
+          DeviceStatusItem(
+              name,
+              if (age != null) "hace ${formatAge(age)}" else place,
+              level,
+          )
+        }
+
+    _deviceStatus.value = DeviceStatus(listOf(glasses, watch, camera, tracker))
+  }
+
+  private suspend fun backendJson(path: String): JSONObject? =
+      backendGet(path)?.let { body -> runCatching { JSONObject(body) }.getOrNull() }
+
+  private suspend fun backendJsonArray(path: String): JSONArray? =
+      backendGet(path)?.let { body -> runCatching { JSONArray(body) }.getOrNull() }
+
+  private suspend fun backendGet(path: String): String? =
+      withContext(Dispatchers.IO) {
+        runCatching {
+              val request =
+                  Request.Builder()
+                      .url(BuildConfig.AURA_BACKEND_URL.trimEnd('/') + path)
+                      .header("Authorization", "Bearer ${BuildConfig.AURA_ACCESS_TOKEN}")
+                      .get()
+                      .build()
+              pairingHttpClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) response.body?.string() else null
+              }
+            }
+            .getOrNull()
+      }
+
+  private fun minutesSince(iso: String): Long? =
+      runCatching {
+            Duration.between(Instant.parse(iso), Instant.now()).toMinutes().coerceAtLeast(0)
+          }
+          .getOrNull()
+
+  private fun formatAge(minutes: Long): String {
+    if (minutes < 60) return "$minutes min"
+    val hours = minutes / 60
+    if (hours < 24) return "$hours h"
+    return "${hours / 24} d"
+  }
 
   fun setSurface(surface: Surface?) {
     synchronized(decoderLock) {
@@ -321,7 +581,15 @@ class CameraViewModel(
         Wearables.createSession(deviceSelector)
             .onSuccess { created ->
               session = created
-              AmbientListeningService.start(getApplication())
+              if (androidx.core.content.ContextCompat.checkSelfPermission(
+                      getApplication(),
+                      android.Manifest.permission.RECORD_AUDIO,
+                  ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+              ) {
+                AmbientListeningService.start(getApplication())
+              } else {
+                Log.w(TAG, "Sin permiso de microfono: la escucha ambiental no arranca")
+              }
               // Subscribe before start() so no initial transitions are missed.
               observeSession(created)
               _uiState.update {
@@ -352,7 +620,7 @@ class CameraViewModel(
 
   /**
    * Ends the device session. The stream and any in-progress recording are not torn down here
-   * directly — stopping the session drives the SDK's stream to a terminal state, which the
+   * directly - stopping the session drives the SDK's stream to a terminal state, which the
    * stream-state collector observes (see [onStreamTerminated]) to stop recording and release stream
    * resources.
    */
@@ -415,8 +683,8 @@ class CameraViewModel(
 
   /**
    * Starts the camera stream (preview). Requires an active session. Camera permission is checked
-   * first (a query, no redirect); if it isn't granted, the actual request — which redirects to the
-   * Meta AI app — is deferred to [confirmCameraPermissionRedirect] so the app-switch is confirmed.
+   * first (a query, no redirect); if it isn't granted, the actual request - which redirects to the
+   * Meta AI app - is deferred to [confirmCameraPermissionRedirect] so the app-switch is confirmed.
    */
   fun startStreaming() {
     Log.i(TAG, "startStreaming requested; session=${_uiState.value.sessionState}, stream=${_uiState.value.streamState}")
@@ -501,7 +769,7 @@ class CameraViewModel(
             added.start().onFailure { error, _ ->
               Log.e(TAG, "Failed to start stream: ${error.description}")
               wearablesViewModel.setRecentError(error.getLocalizedDescription(getApplication()))
-              // A failed start leaves the stream attached and the FGS running — tear both down so the
+              // A failed start leaves the stream attached and the FGS running - tear both down so the
               // UI doesn't stick at STARTING, matching the addCamera() failure path below.
               clearStreamResources()
             }
@@ -673,10 +941,12 @@ class CameraViewModel(
         )
       }
     }
-    _uiState.update { it.copy(isRecognizingFace = true, faceRecognitionMessage = "Buscando una cara…") }
-    delay(900)
+    _uiState.update { it.copy(isRecognizingFace = true, faceRecognitionMessage = "Buscando una cara...") }
+    delay(2_000)
     val crops = mutableListOf<ByteArray>()
-    repeat(3) { index ->
+    // KAN-220: hasta 8 intentos y mas tiempo de enfoque para conseguir 3 caras validas.
+    for (index in 0 until 8) {
+      if (crops.size >= 3) break
       var jpeg = captureDatFrameJpeg()
       var frameAttempt = 0
       while (jpeg == null && frameAttempt < 5) {
@@ -694,7 +964,7 @@ class CameraViewModel(
       } else if (jpeg != null) {
         crops += jpeg
       }
-      if (index < 2) delay(350)
+      if (crops.size < 3) delay(350)
     }
     if (crops.size != 3) {
       _uiState.update {
@@ -706,8 +976,10 @@ class CameraViewModel(
           message = "No se pudo obtener una cara clara. Pide a la persona que mire hacia las gafas.",
       )
     }
+    Log.i(TAG, "Face recognition: crops=${crops.size} sizes=${crops.map { it.size }}")
     return@withLock faceRecognitionApi.recognize(crops).fold(
         onSuccess = { result ->
+          Log.i(TAG, "Face recognition result: status=${result.status} name=${result.displayName} confidence=${result.confidence}")
           if ((result.status == "confirmed" || result.status == "known") && !result.displayName.isNullOrBlank()) {
             val text = if (result.isPatient) "${result.displayName}, eres tú" else "${result.displayName}${result.relationship?.let { ", $it" } ?: ""}"
             _uiState.update { it.copy(isRecognizingFace = false, faceRecognitionMessage = text) }
@@ -857,7 +1129,7 @@ class CameraViewModel(
 
   /**
    * Stops the camera by closing it. Accepting a [java.io.Closeable] parameter satisfies the
-   * AutoCloseableUse detector, which skips methods that take an AutoCloseable argument — the camera
+   * AutoCloseableUse detector, which skips methods that take an AutoCloseable argument - the camera
    * outlives any single `use {}` block, so it is stopped explicitly here rather than auto-closed.
    */
   private fun stopCamera(capability: java.io.Closeable?) {
@@ -1119,7 +1391,7 @@ class CameraViewModel(
       // The clip lives in the cache dir, exposed as a FileProvider content URI; delete through the
       // resolver so it resolves back to the real cache file (the URI's path is the provider
       // mapping,
-      // not a filesystem path). Photos are held in memory — nothing on disk to clean up.
+      // not a filesystem path). Photos are held in memory - nothing on disk to clean up.
       viewModelScope.launch(Dispatchers.IO) {
         runCatching {
           getApplication<Application>().contentResolver.delete(preview.uri, null, null)
@@ -1138,7 +1410,7 @@ class CameraViewModel(
       }
 
   // The glasses store orientation in an EXIF tag that BitmapFactory/ImageDecoder don't apply for
-  // HEIC, so read TAG_ORIENTATION and rotate — otherwise the preview and shared image are sideways.
+  // HEIC, so read TAG_ORIENTATION and rotate - otherwise the preview and shared image are sideways.
   private fun decodeWithOrientation(data: ByteBuffer): Bitmap? {
     val buffer = data.duplicate().apply { rewind() }
     val bytes = ByteArray(buffer.remaining())
@@ -1196,7 +1468,105 @@ class CameraViewModel(
     return matrix
   }
 
+  // KAN-209: transmision en directo desde el portal (gafas).
+  private var liveViewJob: Job? = null
+
+  @Volatile private var liveViewBusy = false
+
+  private fun startLiveViewPolling() {
+    if (liveViewJob?.isActive == true) return
+    liveViewJob =
+        viewModelScope.launch {
+          while (true) {
+            try {
+              val credential =
+                  realtimePreferences.getString("device_credential", "").orEmpty()
+              if (credential.isNotBlank() && !liveViewBusy) {
+                val viewId = fetchPendingLiveView(credential)
+                if (viewId != null) streamLiveView(credential, viewId)
+              }
+            } catch (error: Exception) {
+              Log.w(TAG, "live view poll failed: ${error.message}")
+            }
+            delay(2000)
+          }
+        }
+  }
+
+  private suspend fun fetchPendingLiveView(credential: String): String? =
+      withContext(Dispatchers.IO) {
+        val request =
+            Request.Builder()
+                .url(BuildConfig.AURA_BACKEND_URL.trimEnd('/') + "/v1/live-views")
+                .header("Authorization", "Bearer $credential")
+                .get()
+                .build()
+        pairingHttpClient.newCall(request).execute().use { response ->
+          if (!response.isSuccessful) return@withContext null
+          val views = JSONArray(response.body?.string() ?: "[]")
+          var found: String? = null
+          for (index in 0 until views.length()) {
+            val item = views.optJSONObject(index) ?: continue
+            if (item.optString("source") != "glasses") continue
+            val status = item.optString("status")
+            if (status == "pending" || status == "active") {
+              found = item.optString("id")
+              break
+            }
+          }
+          found
+        }
+      }
+
+  private suspend fun streamLiveView(credential: String, viewId: String) {
+    liveViewBusy = true
+    try {
+      var failures = 0
+      while (failures < 3) {
+        val jpeg = captureDatFrameJpeg() ?: break
+        if (!uploadLiveFrame(credential, viewId, jpeg)) failures++
+        if (!liveViewStillOpen(credential, viewId)) break
+        delay(1200)
+      }
+    } finally {
+      liveViewBusy = false
+    }
+  }
+
+  private suspend fun liveViewStillOpen(credential: String, viewId: String): Boolean =
+      withContext(Dispatchers.IO) {
+        val request =
+            Request.Builder()
+                .url(BuildConfig.AURA_BACKEND_URL.trimEnd('/') + "/v1/live-views/$viewId")
+                .header("Authorization", "Bearer $credential")
+                .get()
+                .build()
+        pairingHttpClient.newCall(request).execute().use { response ->
+          if (!response.isSuccessful) return@withContext false
+          val status = JSONObject(response.body?.string() ?: "{}").optString("status")
+          status == "pending" || status == "active"
+        }
+      }
+
+  private suspend fun uploadLiveFrame(
+      credential: String,
+      viewId: String,
+      bytes: ByteArray,
+  ): Boolean =
+      withContext(Dispatchers.IO) {
+        val request =
+            Request.Builder()
+                .url(BuildConfig.AURA_BACKEND_URL.trimEnd('/') + "/v1/live-views/$viewId/frame")
+                .header("Authorization", "Bearer $credential")
+                .header("X-Faro-Device-Source", "glasses")
+                .post(bytes.toRequestBody("image/jpeg".toMediaType()))
+                .build()
+        runCatching { pairingHttpClient.newCall(request).execute().use { it.isSuccessful } }
+            .getOrDefault(false)
+      }
+
   override fun onCleared() {
+    liveViewJob?.cancel()
     super.onCleared()
     clearStreamResources()
     session?.stop()
@@ -1207,9 +1577,12 @@ class CameraViewModel(
     automaticFaceJob?.cancel()
     faceDetector.close()
     faceAnnouncer.close()
-    pairingHttpClient.dispatcher.executorService.shutdown()
-    pairingHttpClient.connectionPool.evictAll()
+    closeHttpClientQuietly(pairingHttpClient, "CameraViewModel")
     videoRecorder.close()
+  }
+
+  fun dismissImageOverlay() {
+    openAiVoiceController.dismissImageOverlay()
   }
 
   class Factory(

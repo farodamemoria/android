@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
  *
@@ -18,9 +18,10 @@ import android.net.Uri
 import com.meta.wearable.dat.camera.types.StreamState
 import com.meta.wearable.dat.core.session.DeviceSessionState
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.VoiceConnectionState
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.FaroImageOverlay
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.VoiceSubtitle
 
-/** A capture awaiting preview/share — a still photo or a recorded video file. */
+/** A capture awaiting preview/share â€” a still photo or a recorded video file. */
 sealed interface CapturePreview {
   data class Photo(val bitmap: Bitmap) : CapturePreview
 
@@ -31,8 +32,8 @@ data class CameraUiState(
     // Bound directly to the SDK state machines.
     val sessionState: DeviceSessionState = DeviceSessionState.IDLE,
     val streamState: StreamState = StreamState.STOPPED,
-    // Flips once when the first preview frame arrives; drives the loading→preview swap. A one-shot
-    // boolean (not a per-frame counter) keeps the screen from recomposing at the frame rate — the
+    // Flips once when the first preview frame arrives; drives the loadingâ†’preview swap. A one-shot
+    // boolean (not a per-frame counter) keeps the screen from recomposing at the frame rate â€” the
     // SurfaceView renders frames independently of Compose.
     val hasReceivedFirstFrame: Boolean = false,
     // Capture / recording intent.
@@ -48,7 +49,7 @@ data class CameraUiState(
     // Covers the gap before the DAT state flow reports STARTING (for example while HFP is being
     // stopped). Keeping this in UI state makes the start action idempotent and disables controls.
     val isStartingSession: Boolean = false,
-    // True while the stream-start flow is in flight before the SDK stream state turns STARTING —
+    // True while the stream-start flow is in flight before the SDK stream state turns STARTING â€”
     // i.e. while the camera-permission check runs. Folded into isBusy so the Preview button stays
     // disabled for the whole flow, closing the gap where the SDK state machine hasn't moved yet.
     val isStartingStream: Boolean = false,
@@ -58,9 +59,11 @@ data class CameraUiState(
     // technical toggle. Unknown faces are still review-gated by the backend.
     val automaticFaceRecognition: Boolean = true,
     val isRecognizingFace: Boolean = false,
-    val faceRecognitionMessage: String = "Identificación automática activa",
+    val faceRecognitionMessage: String = "IdentificaciÃ³n automÃ¡tica activa",
     // KAN-201: subtitulo de la conversacion (lo que dice Faro o lo que escucha del paciente).
     val subtitle: VoiceSubtitle? = null,
+    // KAN-259: imagen que Faro ha pedido ensenar (foto de un familiar, mapa del llavero...).
+    val imageOverlay: FaroImageOverlay? = null,
 ) {
   /** A session exists and is connected (or connecting); a stream can be started. */
   val hasSession: Boolean

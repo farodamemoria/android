@@ -7,6 +7,7 @@ import android.location.Location
 import android.location.LocationManager
 import android.os.CancellationSignal
 import android.util.Base64
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.BuildConfig
 import java.io.IOException
@@ -204,5 +205,12 @@ class FamilyHelpCoordinator(context: Context, private val scope: CoroutineScope)
         })
       }
 
-  override fun close() { trackingJob?.cancel(); client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll() }
+  override fun close() {
+    trackingJob?.cancel()
+    closeHttpClientQuietly(client, "FamilyHelpCoordinator")
+  }
+
+  private companion object {
+    private const val TAG = "FamilyHelpCoordinator"
+  }
 }

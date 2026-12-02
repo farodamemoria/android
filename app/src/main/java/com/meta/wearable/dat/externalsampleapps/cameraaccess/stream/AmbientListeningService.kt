@@ -14,6 +14,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -31,6 +32,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.BuildConfig
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.MainActivity
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.R
@@ -61,7 +63,13 @@ class AmbientListeningService : Service() {
       val intent = Intent(context, AmbientListeningService::class.java).apply {
         `package` = context.packageName
       }
-      context.startForegroundService(intent)
+      // KAN-230: si el permiso de microfono no esta concedido o Android no permite arrancar un
+      // servicio en primer plano en ese momento, no se debe tumbar la app.
+      try {
+        context.startForegroundService(intent)
+      } catch (error: Throwable) {
+        Log.w(TAG, "No se pudo arrancar la escucha ambiental: ${error.message}")
+      }
     }
 
     fun stop(context: Context) {
@@ -69,7 +77,11 @@ class AmbientListeningService : Service() {
         `package` = context.packageName
         action = ACTION_STOP
       }
-      context.startForegroundService(intent)
+      try {
+        context.startForegroundService(intent)
+      } catch (error: Throwable) {
+        Log.w(TAG, "No se pudo parar la escucha ambiental: ${error.message}")
+      }
     }
   }
 
@@ -112,14 +124,28 @@ class AmbientListeningService : Service() {
 
   override fun onCreate() {
     super.onCreate()
+    // KAN-231: sin permiso de microfono, o si Android no permite el servicio en primer plano
+    // (app en segundo plano / estado no elegible), startForeground lanza SecurityException y
+    // tumba la app. Se comprueba antes y se degrada sin escucha ambiental.
+    if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) !=
+        PackageManager.PERMISSION_GRANTED) {
+      Log.w(TAG, "Sin permiso de microfono: la escucha ambiental no arranca")
+      stopSelf()
+      return
+    }
     createNotificationChannel()
-    startForeground(
-        NOTIFICATION_ID, buildNotification(), if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        } else {
-          0
-        },
-    )
+    try {
+      startForeground(
+          NOTIFICATION_ID, buildNotification(), if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+          } else {
+            0
+          },
+      )
+    } catch (error: Throwable) {
+      Log.w(TAG, "Android no permite ahora el servicio de microfono: ${error.message}")
+      stopSelf()
+    }
   }
 
   override fun onBind(intent: Intent?): IBinder = binder

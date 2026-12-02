@@ -35,6 +35,7 @@ data class CameraCaptureRequest(val callId: String, val safetyInvestigation: Boo
 data class FamilyHelpRequest(val callId: String, val kind: String, val spokenMessage: String)
 data class CurrentLocationRequest(val callId: String)
 data class FaceRecognitionRequest(val callId: String)
+data class HealthVitalsRequest(val callId: String)
 
 enum class VoiceConnectionState {
   STOPPED,
@@ -58,6 +59,8 @@ class OpenAiVoiceController(
   private val running = AtomicBoolean(false)
   private val reconnectHandler = Handler(Looper.getMainLooper())
   private var reconnectAttempt = 0
+  /** KAN-259: trozos de audio descartados seguidos por buffer lleno. */
+  private var playbackDrops = 0
 
   private val _state = MutableStateFlow(VoiceConnectionState.STOPPED)
   val state: StateFlow<VoiceConnectionState> = _state.asStateFlow()
@@ -77,9 +80,19 @@ class OpenAiVoiceController(
   private val _faceRecognitionRequests = MutableSharedFlow<FaceRecognitionRequest>(extraBufferCapacity = 1)
   val faceRecognitionRequests: SharedFlow<FaceRecognitionRequest> = _faceRecognitionRequests
 
+  private val _healthVitalsRequests = MutableSharedFlow<HealthVitalsRequest>(extraBufferCapacity = 1)
+  val healthVitalsRequests: SharedFlow<HealthVitalsRequest> = _healthVitalsRequests
+
   /** KAN-201: ultimo subtitulo de la conversacion (lo que dice Faro o lo que escucha del paciente). */
   private val _subtitle = MutableStateFlow<VoiceSubtitle?>(null)
   val subtitle: StateFlow<VoiceSubtitle?> = _subtitle.asStateFlow()
+  /** KAN-259: imagen que Faro ha pedido ensenar en el movil (foto, mapa...). */
+  private val _imageOverlay = MutableStateFlow<FaroImageOverlay?>(null)
+  val imageOverlay: StateFlow<FaroImageOverlay?> = _imageOverlay.asStateFlow()
+
+  fun dismissImageOverlay() {
+    _imageOverlay.value = null
+  }
   private val subtitleLifetime = FaroSubtitleLifetime()
   private val subtitleExpiry =
       Runnable {
@@ -94,6 +107,9 @@ class OpenAiVoiceController(
 
   @Synchronized fun start(): Boolean {
     if (running.get()) return true
+    // KAN-242: si otra instancia quedo viva (ViewModel recreado), se cierra para no crear
+    // dos sockets que se reemplazan en bucle.
+    activeController.get()?.let { other -> if (other !== this) other.stop() }
     if (
         ActivityCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED ||
@@ -119,6 +135,8 @@ class OpenAiVoiceController(
     }
 
     audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+    // KAN-245: asegurar que el microfono no esta silenciado a nivel de sistema.
+    runCatching { audioManager.isMicrophoneMute = false }
     if (!audioManager.setCommunicationDevice(hfpDevice)) {
       audioManager.mode = AudioManager.MODE_NORMAL
       fail("Android could not activate the glasses HFP route")
@@ -126,6 +144,7 @@ class OpenAiVoiceController(
     }
 
     running.set(true)
+    activeController.set(this)
     _error.value = null
     connectSocket()
     return true
@@ -134,6 +153,9 @@ class OpenAiVoiceController(
   @Synchronized private fun connectSocket() {
     if (!running.get()) return
     _state.value = VoiceConnectionState.CONNECTING
+    // KAN-247: nunca dejar dos sockets vivos (el servidor reemplazaba uno y disparaba el bucle).
+    socket?.let { current -> runCatching { current.cancel() } }
+    socket = null
     val request =
         Request.Builder()
             .url(BuildConfig.REALTIME_BACKEND_URL)
@@ -145,6 +167,7 @@ class OpenAiVoiceController(
 
   @Synchronized fun stop() {
     if (!running.getAndSet(false) && _state.value == VoiceConnectionState.STOPPED) return
+    activeController.compareAndSet(this, null)
     socket?.close(1000, "Voice session ended")
     socket = null
     reconnectHandler.removeCallbacksAndMessages(null)
@@ -162,8 +185,7 @@ class OpenAiVoiceController(
 
   fun close() {
     stop()
-    httpClient.dispatcher.executorService.shutdown()
-    httpClient.connectionPool.evictAll()
+    closeHttpClientQuietly(httpClient, "OpenAiVoiceController")
   }
 
   private val listener =
@@ -182,9 +204,23 @@ class OpenAiVoiceController(
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString): Unit = synchronized(this@OpenAiVoiceController) {
           if (!running.get() || socket !== webSocket) return@synchronized
+          // KAN-259: un buffer de 10 s era demasiado corto para respuestas largas y la app
+          // cerraba el socket ("Playback buffer limit exceeded"); al reconectar se perdian
+          // subtitulos y las gafas caian al asistente de Meta (que habla en ingles).
+          // Ahora se descarta audio solo si el buffer sigue lleno y, si el atascón persiste,
+          // entonces si se reconecta.
           if (playback?.enqueue(bytes.toByteArray()) == false) {
-            webSocket.cancel()
-            scheduleReconnect("Playback buffer limit exceeded")
+            playbackDrops++
+            if (playbackDrops == 1 || playbackDrops % 100 == 0) {
+              Log.w(TAG, "Buffer de audio lleno; se descarta audio ($playbackDrops)")
+            }
+            if (playbackDrops >= MAX_PLAYBACK_DROPS) {
+              playbackDrops = 0
+              webSocket.cancel()
+              scheduleReconnect("Audio playback stalled")
+            }
+          } else {
+            playbackDrops = 0
           }
         }
 
@@ -195,6 +231,26 @@ class OpenAiVoiceController(
               runCatching { JSONObject(text.removePrefix("AUDIO_START:")) }.onSuccess {
                 playback?.begin(it.optString("item_id"), it.optInt("content_index"))
               }
+            }
+            text.startsWith("SHOW_IMAGE:") -> {
+              // KAN-259: el servidor pide ensenar una foto o un mapa en el movil.
+              runCatching { JSONObject(text.removePrefix("SHOW_IMAGE:")) }
+                  .onSuccess { payload ->
+                    val overlay =
+                        FaroImageOverlay(
+                            url = payload.optString("url").takeIf { it.isNotBlank() },
+                            imageBase64 =
+                                payload.optString("image_base64").takeIf { it.isNotBlank() },
+                            caption = payload.optString("caption"),
+                            durationSeconds =
+                                payload.optInt("duration_seconds", 20).coerceIn(5, 120),
+                        )
+                    if (overlay.url != null || overlay.imageBase64 != null) {
+                      _imageOverlay.value = overlay
+                      Log.i(TAG, "Faro pidio mostrar una imagen: ${overlay.caption}")
+                    }
+                  }
+                  .onFailure { Log.e(TAG, "SHOW_IMAGE invalido", it) }
             }
             text == "AUDIO_CLEAR" -> {
               playback?.clearAll()?.forEach {
@@ -248,6 +304,15 @@ class OpenAiVoiceController(
                     }
                   }
                   .onFailure { Log.e(TAG, "Invalid face recognition request", it) }
+            }
+            text.startsWith("HEALTH_VITALS_REQUEST:") -> {
+              runCatching { JSONObject(text.removePrefix("HEALTH_VITALS_REQUEST:")) }
+                  .onSuccess { payload ->
+                    payload.optString("call_id").takeIf { it.isNotBlank() }?.let { callId ->
+                      _healthVitalsRequests.tryEmit(HealthVitalsRequest(callId))
+                    }
+                  }
+                  .onFailure { Log.e(TAG, "Invalid health vitals request", it) }
             }
             // KAN-201: subtitulos de lo que dice Faro y de lo que escucha del paciente.
             text.startsWith("FARO_TEXT:") || text.startsWith("FARO_USER_TEXT:") ->
@@ -351,6 +416,42 @@ class OpenAiVoiceController(
     }
   }
 
+  /** KAN-249: respuesta con pulso, oxigeno y pasos leidos de Health Connect (reloj DM56). */
+  fun submitHealthVitalsResult(
+      callId: String,
+      success: Boolean,
+      status: String,
+      message: String,
+      heartRateBpm: Long? = null,
+      heartRateAt: String? = null,
+      heartRateAgeMinutes: Long? = null,
+      oxygenPercent: Double? = null,
+      oxygenAt: String? = null,
+      oxygenAgeMinutes: Long? = null,
+      stepsToday: Long? = null,
+      distanceMetersToday: Double? = null,
+      caloriesToday: Double? = null,
+      sleepMinutesLastNight: Long? = null,
+  ) {
+    val event = JSONObject().put("type", "health_vitals_result").put("call_id", callId)
+        .put("success", success).put("status", status).put("message", message)
+    heartRateBpm?.let { event.put("heart_rate_bpm", it) }
+    heartRateAt?.let { event.put("heart_rate_at", it) }
+    heartRateAgeMinutes?.let { event.put("heart_rate_age_minutes", it) }
+    oxygenPercent?.let { event.put("oxygen_percent", it) }
+    oxygenAt?.let { event.put("oxygen_at", it) }
+    oxygenAgeMinutes?.let { event.put("oxygen_age_minutes", it) }
+    stepsToday?.let { event.put("steps_today", it) }
+    distanceMetersToday?.let { event.put("distance_meters_today", it) }
+    caloriesToday?.let { event.put("calories_today", it) }
+    sleepMinutesLastNight?.let { event.put("sleep_minutes_last_night", it) }
+    val sent = socket?.send(event.toString()) == true
+    Log.i("FaroVitals", "submit sent=$sent callId=$callId status=$status")
+    if (!sent) {
+      Log.w(TAG, "Socket closed; dropping health vitals result for call $callId")
+    }
+  }
+
   /** KAN-171: habla un texto con la MISMA voz de Faro (TTS del backend), no con el TTS local. */
   fun announce(text: String): Boolean {
     val spoken = text.trim()
@@ -391,12 +492,21 @@ class OpenAiVoiceController(
     return try {
       val record =
           AudioRecord(
-              MediaRecorder.AudioSource.MIC,
+              MediaRecorder.AudioSource.VOICE_COMMUNICATION,
               SAMPLE_RATE,
               AudioFormat.CHANNEL_IN_MONO,
               PCM_FORMAT,
               inputBuffer * 2,
           )
+      // KAN-246: el micro HFP de las gafas no entrega audio fiable; se capta por el
+      // microfono del propio movil y se sigue reproduciendo por las gafas.
+      val phoneMic =
+          audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
+          }
+      if (phoneMic != null) {
+        runCatching { record.setPreferredDevice(phoneMic) }
+      }
       val track =
           AudioTrack.Builder()
               .setAudioAttributes(
@@ -429,7 +539,7 @@ class OpenAiVoiceController(
           override fun playedFrames() = track.playbackHeadPosition.toLong() and 0xffffffffL
           override fun flush() { track.pause(); track.flush(); track.play() }
           override fun release() { try { track.pause(); track.flush() } finally { track.release() } }
-        }, onError = {
+        }, maxBytes = PLAYBACK_BUFFER_BYTES, onError = {
           reconnectHandler.post {
             synchronized(this@OpenAiVoiceController) {
               if (running.get() && audioRecord === record) scheduleReconnect("Audio playback failed")
@@ -447,6 +557,18 @@ class OpenAiVoiceController(
     }
   }
 
+  /** KAN-245: el micro de las gafas llega bajo; se amplifica antes de enviarlo. */
+  private fun applyCaptureGain(buffer: ByteArray, count: Int, gain: Float = 2.0f) {
+    var index = 0
+    while (index + 1 < count) {
+      val sample = (((buffer[index].toInt() and 0xFF) or (buffer[index + 1].toInt() shl 8)).toShort()).toInt()
+      val boosted = (sample * gain).toInt().coerceIn(-32768, 32767)
+      buffer[index] = (boosted and 0xFF).toByte()
+      buffer[index + 1] = ((boosted shr 8) and 0xFF).toByte()
+      index += 2
+    }
+  }
+
   private fun startCapture(webSocket: WebSocket) {
     captureThread =
         Thread(
@@ -457,6 +579,7 @@ class OpenAiVoiceController(
                     record.startRecording()
                     while (running.get() && socket === webSocket && audioRecord === record && !Thread.currentThread().isInterrupted) {
                       val count = record.read(buffer, 0, buffer.size)
+                      if (count > 0) applyCaptureGain(buffer, count)
                       if (count > 0 && !webSocket.send(buffer.toByteString(0, count))) {
                         if (running.get() && socket === webSocket && audioRecord === record) fail("Realtime audio queue is full")
                         break
@@ -491,6 +614,11 @@ class OpenAiVoiceController(
 
   private companion object {
     const val TAG = "OpenAiVoiceController"
+    /** KAN-259: ~120 trozos (~100 s de audio) antes de dar el audio por atascado. */
+    const val MAX_PLAYBACK_DROPS = 120
+    /** KAN-259: 30 s de audio en cola a 24 kHz mono 16 bits (antes 10 s). */
+    const val PLAYBACK_BUFFER_BYTES = 1_440_000
+    val activeController = java.util.concurrent.atomic.AtomicReference<OpenAiVoiceController?>(null)
     
     const val SAMPLE_RATE = 24_000
     const val PCM_FORMAT = AudioFormat.ENCODING_PCM_16BIT

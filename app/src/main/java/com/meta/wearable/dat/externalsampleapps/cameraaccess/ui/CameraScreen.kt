@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
  *
@@ -18,6 +18,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -72,8 +73,22 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.FaroImageLoader
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.FaroImageOverlay
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.mapsLinkFor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.meta.wearable.dat.camera.types.StreamState
@@ -83,6 +98,8 @@ import com.meta.wearable.dat.core.types.RegistrationState
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.R
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.camera.CameraUiState
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.camera.CameraViewModel
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.camera.DeviceStatus
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.camera.DeviceStatusItem
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.VoiceConnectionState
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.WearablesViewModel
 
@@ -108,6 +125,7 @@ fun CameraScreen(
     ),
 ) {
   val ui by cameraViewModel.uiState.collectAsStateWithLifecycle()
+  val deviceStatus by cameraViewModel.deviceStatus.collectAsStateWithLifecycle()
   val wearablesUi by wearablesViewModel.uiState.collectAsStateWithLifecycle()
   val activity = LocalActivity.current
   var showSettingsMenu by remember { mutableStateOf(false) }
@@ -151,6 +169,11 @@ fun CameraScreen(
           },
       )
 
+      DeviceStatusStrip(
+          status = deviceStatus,
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+      )
+
       Spacer(modifier = Modifier.weight(1f))
 
       BottomBar(
@@ -184,7 +207,7 @@ fun CameraScreen(
               Modifier.align(Alignment.BottomCenter)
                   .navigationBarsPadding()
                   .padding(start = 16.dp, end = 16.dp, bottom = 180.dp)
-                  .background(Color(0xE6123F47), RoundedCornerShape(12.dp))
+                  .background(Color(0xE60B2E59), RoundedCornerShape(12.dp))
                   .padding(horizontal = 16.dp, vertical = 10.dp)
                   .testTag("voice_subtitle"),
           contentAlignment = Alignment.Center,
@@ -196,6 +219,11 @@ fun CameraScreen(
             textAlign = TextAlign.Center,
         )
       }
+    }
+
+    // KAN-259: visor de la imagen que Faro pide ensenar (foto de un familiar, mapa del llavero).
+    ui.imageOverlay?.let { overlay ->
+      FaroImageViewer(overlay = overlay, onDismiss = { cameraViewModel.dismissImageOverlay() })
     }
 
     ui.activePreview?.let { preview ->
@@ -818,6 +846,140 @@ private fun UpdateRequiredMessage(modifier: Modifier = Modifier) {
           color = AppColor.UpdateRequiredForeground,
           fontSize = 15.sp,
       )
+    }
+  }
+}
+
+/** KAN-247: tira compacta con el estado de reloj, camara Tapo y llavero. */
+@Composable
+private fun DeviceStatusStrip(status: DeviceStatus, modifier: Modifier = Modifier) {
+  if (status.items.isEmpty()) return
+  Row(
+      modifier =
+          modifier
+              .fillMaxWidth()
+              .background(Color(0xE60B2E59), RoundedCornerShape(14.dp))
+              .border(1.dp, Color(0x336FA8FF), RoundedCornerShape(14.dp))
+              .padding(horizontal = 12.dp, vertical = 8.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    status.items.forEach { item ->
+      Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+        Box(modifier = Modifier.size(8.dp).background(item.color(), CircleShape))
+        Spacer(modifier = Modifier.width(6.dp))
+        Column {
+          Text(
+              text = item.label,
+              color = Color.White,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+          )
+          Text(
+              text = item.detail,
+              color = Color(0xFFC7D4D8),
+              fontSize = 10.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+    }
+  }
+}
+
+private fun DeviceStatusItem.color(): Color =
+    when (level) {
+      "ok" -> Color(0xFF5BD6A4)
+      "warn" -> Color(0xFFF2C14E)
+      else -> Color(0xFFF07B72)
+    }
+
+/**
+ * KAN-259: visor a pantalla completa de la imagen que Faro pide ensenar.
+ * Cierra solo al terminar su duracion, con boton de cerrar y, si es un mapa, boton a Google Maps.
+ */
+@Composable
+private fun FaroImageViewer(overlay: FaroImageOverlay, onDismiss: () -> Unit) {
+  val context = LocalContext.current
+  var bitmap by remember(overlay) { mutableStateOf<android.graphics.Bitmap?>(null) }
+  var failed by remember(overlay) { mutableStateOf(false) }
+
+  LaunchedEffect(overlay) {
+    val loaded = withContext(Dispatchers.IO) { FaroImageLoader.load(overlay) }
+    bitmap = loaded
+    failed = loaded == null
+  }
+  LaunchedEffect(overlay) {
+    kotlinx.coroutines.delay(overlay.durationSeconds.coerceIn(5, 120) * 1000L)
+    onDismiss()
+  }
+
+  Box(
+      modifier =
+          Modifier.fillMaxSize()
+              .background(Color(0xF2000000))
+              .clickable(
+                  interactionSource = remember { MutableInteractionSource() },
+                  indication = null,
+              ) { onDismiss() }
+              .testTag("faro_image_viewer"),
+      contentAlignment = Alignment.Center,
+  ) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      when {
+        bitmap != null ->
+            Image(
+                bitmap = bitmap!!.asImageBitmap(),
+                contentDescription = overlay.caption.ifBlank { "Imagen de Faro" },
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .aspectRatio(bitmap!!.width.toFloat() / bitmap!!.height.toFloat())
+                        .clip(RoundedCornerShape(16.dp)),
+                contentScale = ContentScale.Fit,
+            )
+        failed ->
+            Text(
+                text = "No he podido cargar la imagen",
+                color = Color(0xFFF6F0E4),
+                textAlign = TextAlign.Center,
+            )
+        else -> CircularProgressIndicator(color = Color(0xFFF6F0E4))
+      }
+
+      if (overlay.caption.isNotBlank()) {
+        Text(
+            text = overlay.caption,
+            color = Color(0xFFF6F0E4),
+            fontSize = 20.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        )
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        mapsLinkFor(overlay)?.let { link ->
+          TextButton(
+              onClick = {
+                runCatching {
+                  context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+                }
+                onDismiss()
+              }
+          ) {
+            Text("Abrir en Maps", color = Color(0xFF8ECDFF), fontSize = 18.sp)
+          }
+        }
+        TextButton(onClick = onDismiss) {
+          Text("Cerrar", color = Color(0xFF8ECDFF), fontSize = 18.sp)
+        }
+      }
     }
   }
 }

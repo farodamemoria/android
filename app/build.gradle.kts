@@ -43,7 +43,7 @@ android {
     val auraBackendUrl =
         providers.environmentVariable("AURA_BACKEND_URL").orNull
             ?: localProperties.getProperty("aura_backend_url")
-            ?: "https://d2n7ih9kfxbzvd.cloudfront.net"
+            ?: "https://api.loginea.com"
     val auraAccessToken =
         providers.environmentVariable("AURA_ACCESS_TOKEN").orNull
             ?: localProperties.getProperty("aura_access_token")
@@ -53,13 +53,13 @@ android {
     val realtimeBackendUrl =
         providers.environmentVariable("REALTIME_BACKEND_URL").orNull
             ?: localProperties.getProperty("realtime_backend_url")
-            ?: "wss://d2n7ih9kfxbzvd.cloudfront.net/realtime"
+            ?: "wss://api.loginea.com/realtime"
     buildConfigField("String", "REALTIME_BACKEND_URL", "\"$realtimeBackendUrl\"")
   }
 
   buildTypes {
     debug {
-      versionNameSuffix = "-faro-validated+kan201"
+      versionNameSuffix = "-faro-validated+kan259-imagenes-salud"
     }
     release {
       isMinifyEnabled = true
@@ -90,6 +90,7 @@ dependencies {
   implementation(libs.androidx.activity.compose)
   implementation(platform(libs.androidx.compose.bom))
   implementation(libs.androidx.exifinterface)
+  implementation("androidx.health.connect:connect-client:1.1.0")
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.material.icons.extended)
@@ -104,6 +105,15 @@ dependencies {
   androidTestImplementation(libs.androidx.test.uiautomator)
   androidTestImplementation(libs.androidx.test.rules)
 }
+
+
+
+
+
+
+
+
+
 
 
 

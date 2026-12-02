@@ -81,7 +81,10 @@ class AcousticEventDetector(
       }
       if (burstEndsMs.size >= minBursts) {
         val confidence = confidenceFor(burstEndsMs.size)
-        if (clockMs - lastReportedAtMs >= reportCooldownMs) {
+        // KAN-231/KAN-233 (auditoria 2-dic): con Long.MIN_VALUE el calculo
+        // clockMs - lastReportedAtMs desbordaba y la tos no se reportaba nunca.
+        if (lastReportedAtMs == Long.MIN_VALUE ||
+            clockMs - lastReportedAtMs >= reportCooldownMs) {
           out.add(AcousticDetection("cough", confidence, clockMs))
           lastReportedAtMs = clockMs
         }
