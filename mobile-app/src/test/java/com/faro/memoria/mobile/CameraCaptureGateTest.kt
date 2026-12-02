@@ -26,12 +26,24 @@ class CameraCaptureGateTest {
   }
 
   @Test
-  fun `tras terminar, una peticion nueva vuelve a abrir una sola vez`() {
-    val gate = CameraCaptureGate()
+  fun `tras terminar no reabre hasta pasar el enfriamiento`() {
+    var now = 1_000L
+    val gate = CameraCaptureGate { now }
+    assertTrue(gate.beginAuto("call-1"))
+    gate.finish()
+    assertFalse(gate.beginAuto("call-2"))
+    now += CameraCaptureGate.AUTO_COOLDOWN_MS + 1
+    assertTrue(gate.beginAuto("call-3"))
+    assertFalse(gate.beginAuto("call-4"))
+  }
+
+  @Test
+  fun `el usuario puede abrir aunque este en enfriamiento`() {
+    var now = 1_000L
+    val gate = CameraCaptureGate { now }
     gate.beginAuto("call-1")
     gate.finish()
-    assertTrue(gate.beginAuto("call-2"))
-    assertFalse(gate.beginAuto("call-3"))
+    assertTrue(gate.beginUser())
   }
 
   @Test

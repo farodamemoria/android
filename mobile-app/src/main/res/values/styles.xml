@@ -2,9 +2,12 @@
 <resources>
   <style name="Theme.FaroMobile" parent="android:style/Theme.Material.Light.NoActionBar">
     <item name="android:fontFamily">sans</item>
-    <item name="android:colorAccent">#C99832</item>
-    <item name="android:navigationBarColor">#F6F0E4</item>
-    <item name="android:statusBarColor">#123F47</item>
+    <item name="android:colorAccent">@color/faro_green</item>
+    <item name="android:windowBackground">@drawable/bg_screen</item>
+    <item name="android:navigationBarColor">@color/faro_cream</item>
+    <item name="android:statusBarColor">@color/faro_deep</item>
+    <item name="android:windowLightStatusBar">false</item>
+    <item name="android:windowLightNavigationBar">true</item>
   </style>
   <color name="ic_launcher_background">#F6F0E4</color>
 </resources>

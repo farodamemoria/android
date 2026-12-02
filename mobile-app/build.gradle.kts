@@ -10,12 +10,12 @@ android {
     applicationId = "com.faro.memoria.mobile"
     minSdk = 31
     targetSdk = 36
-    versionCode = 5
-    versionName = "0.1-mvp+kan146"
+    versionCode = 18
+    versionName = "1.5-mvp+kan185"
     val realtimeUrl = providers.environmentVariable("FARO_REALTIME_URL").orNull
-        ?: "wss://d2n7ih9kfxbzvd.cloudfront.net/realtime"
+        ?: "wss://api.loginea.com/realtime"
     val apiUrl = providers.environmentVariable("FARO_API_URL").orNull
-        ?: "https://d2n7ih9kfxbzvd.cloudfront.net"
+        ?: "https://api.loginea.com"
     buildConfigField("String", "REALTIME_URL", "\"$realtimeUrl\"")
     buildConfigField("String", "API_URL", "\"$apiUrl\"")
   }

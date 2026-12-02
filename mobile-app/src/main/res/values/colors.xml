@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="faro_cream">#F3F7FC</color>
+  <color name="faro_cream_soft">#FFFFFF</color>
+  <color name="faro_deep">#0B2E59</color>
+  <color name="faro_green">#0064E0</color>
+  <color name="faro_mint">#DCEBFF</color>
+  <color name="faro_mint_strong">#B7D4FF</color>
+  <color name="faro_coral">#C45B4E</color>
+  <color name="faro_ink">#10243D</color>
+  <color name="faro_muted">#5A708A</color>
+  <color name="faro_white">#FFFFFF</color>
+  <color name="faro_line">#C9D9EA</color>
+</resources>
