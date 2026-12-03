@@ -1025,9 +1025,13 @@ class MainActivity : ComponentActivity() {
     }
     runOnUiThread { runCatching { scanner.stopScan(callback) } }
     val rssi = bestRssi
-    val status = if (rssi != null && rssi >= -80) "near" else "far"
-    val place =
-        if (rssi != null) "cerca del móvil ($rssi dBm)" else "sin señal del llavero"
+    if (rssi == null) {
+      // Sin señal no se borra la ultima posicion conocida: solo se informa en el escaneo.
+      android.util.Log.i("FaroBLE", "llavero no detectado; se conserva la ultima posicion")
+      return
+    }
+    val status = if (rssi >= -80) "near" else "far"
+    val place = "cerca del móvil ($rssi dBm)"
     android.util.Log.i("FaroBLE", "tracker status=$status place=$place")
     postTrackerStatus(credential, status, place)
   }

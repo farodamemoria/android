@@ -43,7 +43,10 @@ class TrackerScanService : Service() {
                 while (!stopped) {
                   try {
                     val credential = deviceCredential()
-                    if (credential.isNotBlank()) poll(credential)
+                    if (credential.isNotBlank()) {
+                      poll(credential)
+                      pollRings(credential)
+                    }
                   } catch (error: Exception) {
                     android.util.Log.w("FaroBLE", "servicio llavero: ${error.message}")
                   }
@@ -119,6 +122,17 @@ class TrackerScanService : Service() {
               val name = result.scanRecord?.deviceName ?: device.name ?: ""
               if (name.contains("Micflip", ignoreCase = true)) {
                 best = maxOf(best ?: Int.MIN_VALUE, result.rssi)
+                val uuids = result.scanRecord?.serviceUuids?.joinToString(",") { it.uuid.toString() }
+                val man = result.scanRecord?.manufacturerSpecificData
+                val manText =
+                    if (man == null || man.size() == 0) ""
+                    else (0 until man.size()).joinToString(",") {
+                      "%04X=%s".format(man.keyAt(it), man.valueAt(it).joinToString("") { b -> "%02X".format(b) })
+                    }
+                android.util.Log.i(
+                    "FaroBLE",
+                    "anuncio llavero rssi=${result.rssi} uuids=[$uuids] man=[$manText]",
+                )
               }
             }
 
@@ -173,8 +187,171 @@ class TrackerScanService : Service() {
     android.util.Log.i("FaroBLE", "servicio: resultado found=${rssi != null} http=$code")
   }
 
-  private fun buildNotification(): Notification {
-    val manager = getSystemService(NotificationManager::class.java)
+  private fun pollRings(credential: String) {
+    val request =
+        Request.Builder()
+            .url(BuildConfig.API_URL.trimEnd('/') + "/v1/trackers/rings/pending")
+            .header("Authorization", "Bearer $credential")
+            .get()
+            .build()
+    val pending =
+        try {
+          http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) null else JSONArray(response.body?.string() ?: "[]")
+          }
+        } catch (error: Exception) {
+          null
+        } ?: return
+    if (pending.length() == 0) return
+    android.util.Log.i("FaroBLE", "servicio: peticion de sonido (${pending.length()})")
+    val result = ringTracker()
+    for (index in 0 until pending.length()) {
+      val ringId = pending.optJSONObject(index)?.optString("id").orEmpty()
+      if (ringId.isBlank()) continue
+      reportRing(credential, ringId, result.first, result.second)
+    }
+  }
+
+  /** Se conecta al llavero y escribe la alerta inmediata (0x2A06) si existe. */
+  private fun ringTracker(): Pair<Boolean, String> =
+      synchronized(gate) {
+        val device = findTrackerDevice() ?: return false to "llavero no detectado"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) !=
+                PackageManager.PERMISSION_GRANTED) {
+          return false to "falta permiso de conexion Bluetooth"
+        }
+        val done = java.util.concurrent.CountDownLatch(1)
+        var played = false
+        var detail = "sin respuesta del llavero"
+        val callback =
+            object : android.bluetooth.BluetoothGattCallback() {
+              override fun onConnectionStateChange(
+                  gatt: android.bluetooth.BluetoothGatt,
+                  status: Int,
+                  newState: Int,
+              ) {
+                if (newState == android.bluetooth.BluetoothProfile.STATE_CONNECTED) {
+                  gatt.discoverServices()
+                } else if (newState == android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) {
+                  done.countDown()
+                }
+              }
+
+              override fun onServicesDiscovered(
+                  gatt: android.bluetooth.BluetoothGatt,
+                  status: Int,
+              ) {
+                for (service in gatt.services) {
+                  val chars =
+                      service.characteristics.joinToString(",") { c ->
+                          "${c.uuid}(props=${c.properties})"
+                      }
+                  android.util.Log.i("FaroBLE", "gatt servicio ${service.uuid} -> $chars")
+                }
+                val target = IMMEDIATE_ALERT
+                val characteristic =
+                    gatt.getService(IMMEDIATE_ALERT_SERVICE)?.getCharacteristic(target)
+                        ?: gatt.services
+                            .flatMap { it.characteristics }
+                            .firstOrNull { it.uuid == target }
+                if (characteristic == null) {
+                  detail = "el llavero no expone el comando de sonido"
+                } else {
+                  val written: Boolean =
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeCharacteristic(
+                            characteristic,
+                            byteArrayOf(0x02),
+                            android.bluetooth.BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+                        ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+                      } else {
+                        @Suppress("DEPRECATION")
+                        run {
+                          characteristic.value = byteArrayOf(0x02)
+                          characteristic.writeType =
+                              android.bluetooth.BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                          @Suppress("DEPRECATION")
+                          gatt.writeCharacteristic(characteristic)
+                        }
+                      }
+                  played = written
+                  detail = if (written) "alerta enviada al llavero" else "no se pudo escribir la alerta"
+                }
+                gatt.disconnect()
+                done.countDown()
+              }
+            }
+        val gatt =
+            runCatching {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    device.connectGatt(this, false, callback, android.bluetooth.BluetoothDevice.TRANSPORT_LE)
+                  } else {
+                    device.connectGatt(this, false, callback)
+                  }
+                }
+                .getOrNull()
+        if (gatt == null) return false to "no se pudo conectar con el llavero"
+        done.await(12, java.util.concurrent.TimeUnit.SECONDS)
+        runCatching { gatt.close() }
+        android.util.Log.i("FaroBLE", "servicio: sonar llavero played=$played ($detail)")
+        played to detail
+      }
+
+  private fun findTrackerDevice(): android.bluetooth.BluetoothDevice? {
+    val manager = getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager
+    val scanner = manager?.adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return null
+    val found = java.util.concurrent.atomic.AtomicReference<android.bluetooth.BluetoothDevice?>()
+    val callback =
+        object : ScanCallback() {
+          override fun onScanResult(callbackType: Int, result: ScanResult?) {
+            val device = result?.device ?: return
+            val name = result.scanRecord?.deviceName ?: device.name ?: ""
+            if (name.contains("Micflip", ignoreCase = true)) {
+              found.compareAndSet(null, device)
+            }
+          }
+        }
+    val started =
+        runCatching {
+              scanner.startScan(
+                  null,
+                  ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                  callback,
+              )
+            }
+            .isSuccess
+    if (!started) return null
+    try {
+      var waited = 0
+      while (waited < 6_000 && found.get() == null) {
+        Thread.sleep(250)
+        waited += 250
+      }
+    } finally {
+      runCatching { scanner.stopScan(callback) }
+    }
+    return found.get()
+  }
+
+  private fun reportRing(credential: String, ringId: String, played: Boolean, detail: String) {
+    val body = JSONObject().put("played", played).put("detail", detail.take(180))
+    val request =
+        Request.Builder()
+            .url(BuildConfig.API_URL.trimEnd('/') + "/v1/trackers/rings/$ringId/result")
+            .header("Authorization", "Bearer $credential")
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+    try {
+      http.newCall(request).execute().use { response ->
+        android.util.Log.i("FaroBLE", "servicio: sonido publicado http=${response.code}")
+      }
+    } catch (error: Exception) {
+      android.util.Log.w("FaroBLE", "servicio: fallo al publicar sonido ${error.message}")
+    }
+  }
+
+  private fun buildNotification(): Notification {    val manager = getSystemService(NotificationManager::class.java)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val channel =
           NotificationChannel(CHANNEL_ID, "Llavero Faro", NotificationManager.IMPORTANCE_LOW)
@@ -203,6 +380,11 @@ class TrackerScanService : Service() {
   companion object {
     private const val CHANNEL_ID = "faro-llavero"
     private const val NOTIFICATION_ID = 41
+
+    /** Alerta inmediata del estandar BLE (Find Me / proximidad). */
+    private val IMMEDIATE_ALERT = java.util.UUID.fromString("00002a06-0000-1000-8000-00805f9b34fb")
+    private val IMMEDIATE_ALERT_SERVICE =
+        java.util.UUID.fromString("00001802-0000-1000-8000-00805f9b34fb")
 
     /** Evita que dos escaneos BLE (app y servicio) coincidan y fallen. */
     val gate = Any()

@@ -10,8 +10,8 @@ android {
     applicationId = "com.faro.memoria.mobile"
     minSdk = 31
     targetSdk = 36
-    versionCode = 25
-    versionName = "1.8-mvp+kan185h"
+    versionCode = 28
+    versionName = "1.8-mvp+kan185k"
     val realtimeUrl = providers.environmentVariable("FARO_REALTIME_URL").orNull
         ?: "wss://api.loginea.com/realtime"
     val apiUrl = providers.environmentVariable("FARO_API_URL").orNull
