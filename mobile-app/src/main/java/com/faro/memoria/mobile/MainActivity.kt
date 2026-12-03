@@ -65,11 +65,12 @@ class MainActivity : ComponentActivity() {
   private var hideImageRunnable: Runnable? = null
   private var imageCapture: ImageCapture? = null
   private var cameraProvider: ProcessCameraProvider? = null
-  private val http = OkHttpClient()
+  private val http = DohDns.install(OkHttpClient.Builder()).build()
   private val preferences by lazy { getSharedPreferences("faro-mobile", MODE_PRIVATE) }
   private lateinit var notificationsButton: Button
   private lateinit var bleButton: Button
   private var bleScanning = false
+  private val trackerScanLock = Any()
   private var listening = false
   private val cameraGate = CameraCaptureGate()
   private var autoCapturePending = false
@@ -372,7 +373,10 @@ class MainActivity : ComponentActivity() {
     startDeviceStatusPolling()
     startLiveViewPolling()
     startTrackerScanLoop()
-    startScanRequestLoop()
+    // KAN-259: la escucha de peticiones vive en el servicio en primer plano.
+    if (preferences.getString("device_credential", "").orEmpty().isNotBlank()) {
+      runCatching { TrackerScanService.start(this) }
+    }
   }
 
   private fun initCamera() {
@@ -832,6 +836,7 @@ class MainActivity : ComponentActivity() {
         pair.isEnabled = true
         result.onSuccess { credential ->
           preferences.edit().putString("device_credential", credential).apply()
+          runCatching { TrackerScanService.start(this@MainActivity) }
           pairingCode.text.clear()
           pairingCode.clearFocus()
           getSystemService(InputMethodManager::class.java)
@@ -1054,6 +1059,26 @@ class MainActivity : ComponentActivity() {
             .also { it.start() }
   }
 
+  /** KAN-259: en movil la resolucion DNS de api.loginea.com falla a ratos; reintenta. */
+  private fun <T> withNetworkRetry(attempts: Int = 3, block: () -> T?): T? {
+    var lastError: Exception? = null
+    for (index in 0 until attempts) {
+      try {
+        return block()
+      } catch (error: Exception) {
+        lastError = error
+        android.util.Log.w("FaroBLE", "red fallo (intento ${index + 1}): ${error.message}")
+        try {
+          Thread.sleep(2_000L * (index + 1))
+        } catch (interrupted: InterruptedException) {
+          return null
+        }
+      }
+    }
+    android.util.Log.w("FaroBLE", "red no disponible: ${lastError?.message}")
+    return null
+  }
+
   private fun pollPendingScans(credential: String) {
     val request =
         Request.Builder()
@@ -1062,13 +1087,16 @@ class MainActivity : ComponentActivity() {
             .get()
             .build()
     val pending =
-        runCatching {
-              http.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use null
-                JSONArray(response.body?.string() ?: "[]")
-              }
+        withNetworkRetry {
+          http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+              android.util.Log.w("FaroBLE", "pending scans http=${response.code}")
+              null
+            } else {
+              JSONArray(response.body?.string() ?: "[]")
             }
-            .getOrNull() ?: return
+          }
+        } ?: return
     if (pending.length() == 0) return
     android.util.Log.i("FaroBLE", "portal pide comprobar el llavero (${pending.length()})")
     val rssi = scanTrackerRssi()
@@ -1091,48 +1119,71 @@ class MainActivity : ComponentActivity() {
             .header("Authorization", "Bearer $credential")
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
-    runCatching { http.newCall(request).execute().use { it.isSuccessful } }
-    val code =
-        runCatching {
-              http.newCall(request).execute().use { it.code }
-            }
-            .getOrDefault(-1)
+    var code = -1
+    for (attempt in 1..3) {
+      code =
+          try {
+            http.newCall(request).execute().use { it.code }
+          } catch (error: Exception) {
+            android.util.Log.w(
+                "FaroBLE",
+                "fallo al publicar el resultado (intento $attempt): ${error.message}",
+            )
+            -1
+          }
+      if (code in 200..299) break
+      try {
+        Thread.sleep(3_000)
+      } catch (interrupted: InterruptedException) {
+        break
+      }
+    }
     android.util.Log.i("FaroBLE", "resultado comprobacion llavero: found=$found rssi=$rssi http=$code")
   }
 
-  private fun scanTrackerRssi(): Int? {
-    val manager = getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager
-    val scanner = manager?.adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return null
-    var bestRssi: Int? = null
-    val callback =
-        object : ScanCallback() {
-          override fun onScanResult(callbackType: Int, result: ScanResult?) {
-            val device = result?.device ?: return
-            val name = result.scanRecord?.deviceName ?: device.name ?: ""
-            val match =
-                name.contains(trackerName, ignoreCase = true) ||
-                    device.address.equals(trackerAddress, ignoreCase = true)
-            if (match) bestRssi = maxOf(bestRssi ?: Int.MIN_VALUE, result.rssi)
-          }
+  private fun scanTrackerRssi(): Int? =
+      synchronized(TrackerScanService.gate) {
+        val manager = getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager
+        val scanner = manager?.adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return null
+        var bestRssi: Int? = null
+        val callback =
+            object : ScanCallback() {
+              override fun onScanResult(callbackType: Int, result: ScanResult?) {
+                val device = result?.device ?: return
+                val name = result.scanRecord?.deviceName ?: device.name ?: ""
+                val match =
+                    name.contains(trackerName, ignoreCase = true) ||
+                        device.address.equals(trackerAddress, ignoreCase = true)
+                if (match) bestRssi = maxOf(bestRssi ?: Int.MIN_VALUE, result.rssi)
+              }
+
+              override fun onScanFailed(errorCode: Int) {
+                android.util.Log.w("FaroBLE", "scan fallido error=$errorCode")
+              }
+            }
+        val started =
+            runCatching {
+                  scanner.startScan(
+                      null,
+                      ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                      callback,
+                  )
+                }
+                .isSuccess
+        if (!started) {
+          android.util.Log.w("FaroBLE", "no se pudo iniciar el escaneo del llavero")
+          return null
         }
-    runOnUiThread {
-      runCatching {
-        scanner.startScan(
-            null,
-            ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
-            callback,
-        )
+        try {
+          Thread.sleep(8_000)
+        } catch (interrupted: InterruptedException) {
+          runCatching { scanner.stopScan(callback) }
+          return null
+        }
+        runCatching { scanner.stopScan(callback) }
+        android.util.Log.i("FaroBLE", "escaneo llavero terminado rssi=$bestRssi")
+        bestRssi
       }
-    }
-    try {
-      Thread.sleep(8_000)
-    } catch (interrupted: InterruptedException) {
-      runOnUiThread { runCatching { scanner.stopScan(callback) } }
-      return null
-    }
-    runOnUiThread { runCatching { scanner.stopScan(callback) } }
-    return bestRssi
-  }
 
   private fun postTrackerStatus(credential: String, status: String, place: String) {
     val trackerId =
