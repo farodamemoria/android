@@ -205,6 +205,12 @@ class TrackerScanService : Service() {
     if (pending.length() == 0) return
     android.util.Log.i("FaroBLE", "servicio: peticion de sonido (${pending.length()})")
     val result = ringTracker()
+    if (!result.first && result.second.startsWith("llavero no detectado")) {
+      // KAN-266: el P27 solo anuncia a ratos; si aun no se anuncia, la peticion sigue pendiente
+      // y se reintentara en el siguiente ciclo (hasta que el backend la marque vencida).
+      android.util.Log.i("FaroBLE", "servicio: llavero aun no anunciado; el sonido queda pendiente")
+      return
+    }
     for (index in 0 until pending.length()) {
       val ringId = pending.optJSONObject(index)?.optString("id").orEmpty()
       if (ringId.isBlank()) continue
@@ -212,10 +218,25 @@ class TrackerScanService : Service() {
     }
   }
 
-  /** Se conecta al llavero y escribe la alerta inmediata (0x2A06) si existe. */
+  /**
+   * KAN-266: puede haber varios anuncios que encajen con FD44 (falso positivo de otro accesorio).
+   * Se prueban todos los candidatos y se usa el que exponga el comando de sonido.
+   */
   private fun ringTracker(): Pair<Boolean, String> =
       synchronized(gate) {
-        val device = findTrackerDevice() ?: return false to "llavero no detectado"
+        val devices = findTrackerDevices()
+        if (devices.isEmpty()) return false to "llavero no detectado"
+        var lastDetail = "sin respuesta del llavero"
+        for (device in devices) {
+          val result = ringDevice(device)
+          if (result.first) return result
+          lastDetail = result.second
+        }
+        false to lastDetail
+      }
+
+  /** Intenta hacer sonar UN dispositivo concreto (alerta inmediata 0x2A06 o DULT). */
+  private fun ringDevice(device: android.bluetooth.BluetoothDevice): Pair<Boolean, String> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) !=
                 PackageManager.PERMISSION_GRANTED) {
@@ -249,12 +270,21 @@ class TrackerScanService : Service() {
                       }
                   android.util.Log.i("FaroBLE", "gatt servicio ${service.uuid} -> $chars")
                 }
-                val target = IMMEDIATE_ALERT
-                val characteristic =
-                    gatt.getService(IMMEDIATE_ALERT_SERVICE)?.getCharacteristic(target)
+                // 1) Alerta inmediata clasica (0x2A06). 2) Accesorios Google Find My Device (DULT):
+                //    escribir 0x00 0x03 en 8e0c0001-... inicia el sonido (protocolo DULT).
+                val immediateAlert =
+                    gatt.getService(IMMEDIATE_ALERT_SERVICE)?.getCharacteristic(IMMEDIATE_ALERT)
                         ?: gatt.services
                             .flatMap { it.characteristics }
-                            .firstOrNull { it.uuid == target }
+                            .firstOrNull { it.uuid == IMMEDIATE_ALERT }
+                val dultControl =
+                    gatt.getService(DULT_SERVICE)?.getCharacteristic(DULT_CHARACTERISTIC)
+                        ?: gatt.services
+                            .flatMap { it.characteristics }
+                            .firstOrNull { it.uuid == DULT_CHARACTERISTIC }
+                val characteristic = immediateAlert ?: dultControl
+                val payload =
+                    if (immediateAlert != null) byteArrayOf(0x02) else byteArrayOf(0x00, 0x03)
                 if (characteristic == null) {
                   detail = "el llavero no expone el comando de sonido"
                 } else {
@@ -262,13 +292,13 @@ class TrackerScanService : Service() {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         gatt.writeCharacteristic(
                             characteristic,
-                            byteArrayOf(0x02),
+                            payload,
                             android.bluetooth.BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
                         ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
                       } else {
                         @Suppress("DEPRECATION")
                         run {
-                          characteristic.value = byteArrayOf(0x02)
+                          characteristic.value = payload
                           characteristic.writeType =
                               android.bluetooth.BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                           @Suppress("DEPRECATION")
@@ -276,7 +306,10 @@ class TrackerScanService : Service() {
                         }
                       }
                   played = written
-                  detail = if (written) "alerta enviada al llavero" else "no se pudo escribir la alerta"
+                  val via = if (immediateAlert != null) "alerta inmediata" else "DULT (Find My Device)"
+                  detail =
+                      if (written) "sonido enviado al llavero ($via)"
+                      else "no se pudo escribir el comando de sonido"
                 }
                 gatt.disconnect()
                 done.countDown()
@@ -295,20 +328,19 @@ class TrackerScanService : Service() {
         done.await(12, java.util.concurrent.TimeUnit.SECONDS)
         runCatching { gatt.close() }
         android.util.Log.i("FaroBLE", "servicio: sonar llavero played=$played ($detail)")
-        played to detail
-      }
+        return played to detail
+  }
 
-  private fun findTrackerDevice(): android.bluetooth.BluetoothDevice? {
+  private fun findTrackerDevices(): List<android.bluetooth.BluetoothDevice> {
     val manager = getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager
-    val scanner = manager?.adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return null
-    val found = java.util.concurrent.atomic.AtomicReference<android.bluetooth.BluetoothDevice?>()
+    val scanner = manager?.adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return emptyList()
+    val found = java.util.concurrent.CopyOnWriteArrayList<android.bluetooth.BluetoothDevice>()
     val callback =
         object : ScanCallback() {
           override fun onScanResult(callbackType: Int, result: ScanResult?) {
             val device = result?.device ?: return
-            val name = result.scanRecord?.deviceName ?: device.name ?: ""
-            if (FaroTrackerFilter.matches(result)) { // KAN-265: nombre o servicio FD44
-              found.compareAndSet(null, device)
+            if (FaroTrackerFilter.matches(result) && found.none { it.address == device.address }) {
+              found.add(device)
             }
           }
         }
@@ -321,17 +353,19 @@ class TrackerScanService : Service() {
               )
             }
             .isSuccess
-    if (!started) return null
+    if (!started) return emptyList()
     try {
       var waited = 0
-      while (waited < 6_000 && found.get() == null) {
+      while (waited < 15_000 && found.isEmpty()) {
         Thread.sleep(250)
         waited += 250
       }
+      // deja un margen corto para captar otros candidatos (p. ej. otro accesorio con FD44)
+      Thread.sleep(1_500)
     } finally {
       runCatching { scanner.stopScan(callback) }
     }
-    return found.get()
+    return found.toList()
   }
 
   private fun reportRing(credential: String, ringId: String, played: Boolean, detail: String) {
@@ -370,7 +404,7 @@ class TrackerScanService : Service() {
         else Notification.Builder(this)
     return builder
         .setContentTitle("Faro vigila el llavero")
-        .setContentText("Puedes probar la conexión desde Faro Familia cuando quieras.")
+        .setContentText("Puedes probar la conexiÃƒÂ³n desde Faro Familia cuando quieras.")
         .setSmallIcon(android.R.drawable.ic_menu_mylocation)
         .setContentIntent(open)
         .setOngoing(true)
@@ -385,6 +419,12 @@ class TrackerScanService : Service() {
     private val IMMEDIATE_ALERT = java.util.UUID.fromString("00002a06-0000-1000-8000-00805f9b34fb")
     private val IMMEDIATE_ALERT_SERVICE =
         java.util.UUID.fromString("00001802-0000-1000-8000-00805f9b34fb")
+
+    // KAN-266: servicio "accessory non-owner" del protocolo DULT (accesorios Google Find My Device).
+    private val DULT_SERVICE =
+        java.util.UUID.fromString("15190001-12f4-c226-88ed-2ac5579f2a85")
+    private val DULT_CHARACTERISTIC =
+        java.util.UUID.fromString("8e0c0001-1d68-fb92-bf61-48377421680e")
 
     /** Evita que dos escaneos BLE (app y servicio) coincidan y fallen. */
     val gate = Any()
