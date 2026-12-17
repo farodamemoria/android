@@ -287,7 +287,12 @@ class TrackerScanService : Service() {
                     if (immediateAlert != null) byteArrayOf(0x02) else byteArrayOf(0x00, 0x03)
                 if (characteristic == null) {
                   detail = "el llavero no expone el comando de sonido"
+                  gatt.disconnect()
+                  done.countDown()
                 } else {
+                  // KAN-266: AirGuard activa las notificaciones de la caracteristica antes de escribir
+                  // y NO desconecta hasta recibir onCharacteristicWrite (si se corta antes, el llavero no suena).
+                  runCatching { gatt.setCharacteristicNotification(characteristic, true) }
                   val written: Boolean =
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         gatt.writeCharacteristic(
@@ -305,14 +310,33 @@ class TrackerScanService : Service() {
                           gatt.writeCharacteristic(characteristic)
                         }
                       }
-                  played = written
                   val via = if (immediateAlert != null) "alerta inmediata" else "DULT (Find My Device)"
-                  detail =
-                      if (written) "sonido enviado al llavero ($via)"
-                      else "no se pudo escribir el comando de sonido"
+                  if (!written) {
+                    detail = "no se pudo escribir el comando de sonido"
+                    gatt.disconnect()
+                    done.countDown()
+                  } else {
+                    detail = "comando enviado, esperando confirmacion ($via)"
+                  }
                 }
-                gatt.disconnect()
-                done.countDown()
+              }
+
+              override fun onCharacteristicWrite(
+                  gatt: android.bluetooth.BluetoothGatt,
+                  characteristic: android.bluetooth.BluetoothGattCharacteristic,
+                  status: Int,
+              ) {
+                played = status == android.bluetooth.BluetoothGatt.GATT_SUCCESS
+                detail =
+                    if (played) "sonido confirmado por el llavero"
+                    else "el llavero rechazo el comando (status=$status)"
+                // Mantener la conexion unos segundos para que el llavero reproduzca el sonido.
+                Thread {
+                      Thread.sleep(3_500)
+                      runCatching { gatt.disconnect() }
+                      done.countDown()
+                    }
+                    .start()
               }
             }
         val gatt =
@@ -404,7 +428,7 @@ class TrackerScanService : Service() {
         else Notification.Builder(this)
     return builder
         .setContentTitle("Faro vigila el llavero")
-        .setContentText("Puedes probar la conexiÃƒÂ³n desde Faro Familia cuando quieras.")
+        .setContentText("Puedes probar la conexión desde Faro Familia cuando quieras.")
         .setSmallIcon(android.R.drawable.ic_menu_mylocation)
         .setContentIntent(open)
         .setOngoing(true)
