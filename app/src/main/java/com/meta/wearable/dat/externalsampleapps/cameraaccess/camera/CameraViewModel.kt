@@ -470,16 +470,20 @@ class CameraViewModel(
           else -> DeviceStatusItem("Gafas", "sin registrar", "warn")
         }
     val vitals = runCatching { healthVitalsReader.latest() }.getOrNull()
+    // KAN-264: el reloj puede estar sincronizando sin pulso (p. ej. solo oxigeno/pasos).
+    // Antes el cartel solo miraba el pulso y decia "sin datos recientes" aunque hubiera datos frescos.
+    val freshAge =
+        listOfNotNull(vitals?.heartRateAgeMinutes, vitals?.oxygenAgeMinutes).minOrNull()
     val watch =
         when {
           vitals == null || vitals.status == "unavailable" ->
               DeviceStatusItem("Reloj", "sin acceso a salud", "bad")
-          vitals.heartRateAgeMinutes == null ->
+          freshAge == null ->
               DeviceStatusItem("Reloj", "sin datos recientes", "warn")
-          vitals.heartRateAgeMinutes <= 15 ->
-              DeviceStatusItem("Reloj", "hace ${vitals.heartRateAgeMinutes} min", "ok")
-          else ->
-              DeviceStatusItem("Reloj", "hace ${vitals.heartRateAgeMinutes} min", "warn")
+          freshAge <= 15 && vitals.heartRateAgeMinutes == null ->
+              DeviceStatusItem("Reloj", "hace $freshAge min (sin pulso)", "ok")
+          freshAge <= 15 -> DeviceStatusItem("Reloj", "hace $freshAge min", "ok")
+          else -> DeviceStatusItem("Reloj", "hace $freshAge min", "warn")
         }
 
     val cameraJson = backendJson("/v1/camera/status")

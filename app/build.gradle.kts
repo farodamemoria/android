@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
  *
@@ -38,8 +38,8 @@ android {
 
     // Meta Wearables Device Access Toolkit Setup
     // Developer Mode (0/0): conecta a traves de la app Meta AI (app habilitada por el usuario).
-    manifestPlaceholders["mwdat_application_id"] = "0"
-    manifestPlaceholders["mwdat_client_token"] = "0"
+    manifestPlaceholders["mwdat_application_id"] = "1388496966568387"
+    manifestPlaceholders["mwdat_client_token"] = "AR|1388496966568387|6d2d8ad9c195f8b6362681079c9f63ed"
     val auraBackendUrl =
         providers.environmentVariable("AURA_BACKEND_URL").orNull
             ?: localProperties.getProperty("aura_backend_url")
@@ -59,7 +59,7 @@ android {
 
   buildTypes {
     debug {
-      versionNameSuffix = "-faro-validated+kan259-imagenes-salud"
+      versionNameSuffix = "-faro-validated+kan263-dat-reloj"
     }
     release {
       isMinifyEnabled = true
