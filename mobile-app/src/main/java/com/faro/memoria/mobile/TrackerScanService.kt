@@ -120,7 +120,7 @@ class TrackerScanService : Service() {
             override fun onScanResult(callbackType: Int, result: ScanResult?) {
               val device = result?.device ?: return
               val name = result.scanRecord?.deviceName ?: device.name ?: ""
-              if (name.contains("Micflip", ignoreCase = true)) {
+              if (FaroTrackerFilter.matches(result)) { // KAN-265: nombre o servicio FD44
                 best = maxOf(best ?: Int.MIN_VALUE, result.rssi)
                 val uuids = result.scanRecord?.serviceUuids?.joinToString(",") { it.uuid.toString() }
                 val man = result.scanRecord?.manufacturerSpecificData
@@ -307,7 +307,7 @@ class TrackerScanService : Service() {
           override fun onScanResult(callbackType: Int, result: ScanResult?) {
             val device = result?.device ?: return
             val name = result.scanRecord?.deviceName ?: device.name ?: ""
-            if (name.contains("Micflip", ignoreCase = true)) {
+            if (FaroTrackerFilter.matches(result)) { // KAN-265: nombre o servicio FD44
               found.compareAndSet(null, device)
             }
           }

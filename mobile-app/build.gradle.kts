@@ -11,7 +11,7 @@ android {
     minSdk = 31
     targetSdk = 36
     versionCode = 28
-    versionName = "1.8-mvp+kan185k"
+    versionName = "2.0-mvp+kan265-p27"
     val realtimeUrl = providers.environmentVariable("FARO_REALTIME_URL").orNull
         ?: "wss://api.loginea.com/realtime"
     val apiUrl = providers.environmentVariable("FARO_API_URL").orNull

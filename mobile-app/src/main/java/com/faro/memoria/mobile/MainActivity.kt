@@ -940,9 +940,31 @@ class MainActivity : ComponentActivity() {
         object : ScanCallback() {
           override fun onScanResult(callbackType: Int, result: ScanResult?) {
             val device = result?.device
-            val name = result?.scanRecord?.deviceName ?: device?.name ?: ""
+            val record = result?.scanRecord
+            val name = record?.deviceName ?: device?.name ?: ""
             val address = device?.address ?: "?"
-            val entry = "name=$name address=$address rssi=${result?.rssi}"
+            // KAN-265: el P27 rota la MAC y anuncia sin nombre; se registran UUID y datos para identificarlo.
+            val uuids = record?.serviceUuids?.joinToString(",") { it.toString() } ?: ""
+            val serviceData = record?.serviceData?.keys?.joinToString(",") { it.toString() } ?: ""
+            val serviceValues =
+                record?.serviceData?.entries?.joinToString(",") { entry ->
+                  "%s=%s".format(
+                      entry.key.toString().substring(4, 8),
+                      android.util.Base64.encodeToString(entry.value, 0).trim(),
+                  )
+                } ?: ""
+            val manufacturer = record?.manufacturerSpecificData
+            val mfr =
+                if (manufacturer != null && manufacturer.size() > 0) {
+                  (0 until manufacturer.size()).joinToString(",") { index ->
+                    "%04X=%s".format(
+                        manufacturer.keyAt(index),
+                        android.util.Base64.encodeToString(manufacturer.valueAt(index), 0).trim(),
+                    )
+                  }
+                } else ""
+            val entry =
+                "name=$name address=$address rssi=${result?.rssi} uuids=[$uuids] svcData=[$serviceData] svcVals=[$serviceValues] mfr=[$mfr]"
             if (found.add(entry)) {
               android.util.Log.i("FaroBLE", entry)
             }
@@ -1002,9 +1024,8 @@ class MainActivity : ComponentActivity() {
           override fun onScanResult(callbackType: Int, result: ScanResult?) {
             val device = result?.device ?: return
             val name = result.scanRecord?.deviceName ?: device.name ?: ""
-            val match =
-                name.contains(trackerName, ignoreCase = true) ||
-                    device.address.equals(trackerAddress, ignoreCase = true)
+            // KAN-265: tambien por servicio FD44 (fuera del modo emparejamiento no hay nombre ni MAC fija).
+            val match = FaroTrackerFilter.matches(name, device.address, result.scanRecord)
             if (match) bestRssi = maxOf(bestRssi ?: Int.MIN_VALUE, result.rssi)
           }
         }
